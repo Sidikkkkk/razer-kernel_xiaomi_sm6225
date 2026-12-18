@@ -1,0 +1,115 @@
+name: Build razer kernel (Redmi 10C fog/rain/wind)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bakasu_ref:
+        description: "BakaSU branch/tag (only used while the tree is still unpatched)"
+        default: "main"
+      release:
+        description: "Publish a GitHub release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/Sidikkkkk/rystx-kernel_xiaomi_sm6225.git
+  UPSTREAM_BRANCH: rystx-default
+  DEFCONFIG: vendor/fog-perf_defconfig
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libssl-dev libelf-dev \
+            libncurses5-dev python3 zip unzip curl wget zstd lz4 \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Prepare kernel source
+        run: |
+          if [ -f Makefile ] && [ -d KernelSU/kernel ]; then
+            echo "Repo already contains the razer kernel tree, building in place."
+            echo "SRC=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          else
+            echo "Repo has no kernel yet: importing ${UPSTREAM_BRANCH} and applying razer patches."
+            git clone --depth 1 -b "$UPSTREAM_BRANCH" "$UPSTREAM" "$RUNNER_TEMP/src"
+            python3 razer-scripts/apply.py "$RUNNER_TEMP/src" "${{ inputs.bakasu_ref }}"
+            echo "SRC=$RUNNER_TEMP/src" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download Clang 14.0.6 (ZyCromerZ)
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL -o /tmp/clang.tar.gz \
+            "https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C "$RUNNER_TEMP/clang"
+          rm -f /tmp/clang.tar.gz
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -1
+
+      - name: Configure
+        working-directory: ${{ env.SRC }}
+        run: |
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          for cfg in CONFIG_KSU=y CONFIG_KSU_MANUAL_HOOK=y CONFIG_KALLSYMS_ALL=y 'CONFIG_LOCALVERSION="-razer"'; do
+            grep -qxF "$cfg" out/.config || { echo "Missing $cfg"; grep -E "${cfg%%=*}" out/.config || true; exit 1; }
+          done
+          echo "Config OK"
+
+      - name: Compile
+        working-directory: ${{ env.SRC }}
+        run: |
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          export KBUILD_BUILD_USER=razer
+          export KBUILD_BUILD_HOST=razer-ci
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- Image.gz 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
+
+      - name: Package AnyKernel3 zip
+        id: package
+        working-directory: ${{ env.SRC }}
+        run: |
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          ZIP="razer-fog-BakaSU-${STAMP}.zip"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 "$RUNNER_TEMP/AnyKernel3"
+          rm -rf "$RUNNER_TEMP/AnyKernel3/.git" "$RUNNER_TEMP/AnyKernel3/README.md"
+          cp out/arch/arm64/boot/Image.gz "$RUNNER_TEMP/AnyKernel3/Image.gz"
+          cp "$GITHUB_WORKSPACE/razer-scripts/anykernel.sh" "$RUNNER_TEMP/AnyKernel3/anykernel.sh"
+          (cd "$RUNNER_TEMP/AnyKernel3" && zip -r9 "$GITHUB_WORKSPACE/$ZIP" . -x '*.git*')
+          cd "$GITHUB_WORKSPACE" && sha256sum "$ZIP" | tee "$ZIP.sha256"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: razer-fog-${{ github.run_number }}
+          path: |
+            razer-fog-*.zip
+            razer-fog-*.sha256
+            build.log
+          if-no-files-found: ignore
+
+      - name: Publish release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="razer-fog-${{ github.run_number }}"
+          gh release create "$TAG" razer-fog-*.zip razer-fog-*.sha256 \
+            --title "razer fog #${{ github.run_number }}" \
+            --notes "razer kernel for Redmi 10C (fog/rain/wind) - Linux 4.19.325 + BakaSU (manual hooks)"
