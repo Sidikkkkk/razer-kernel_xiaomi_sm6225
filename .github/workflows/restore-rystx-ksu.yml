@@ -1,0 +1,42 @@
+name: Restore rystX KernelSU + SUSFS
+
+# Puts the original rystx-default KSU driver (backslashxx KernelSU 12107+155)
+# and SUSFS v1.5.5 back, dropping BakaSU and every razer tweak except the
+# "-razer" version suffix.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/Sidikkkkk/rystx-kernel_xiaomi_sm6225.git
+  UPSTREAM_BRANCH: rystx-default
+
+jobs:
+  restore:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Fetch pristine upstream
+        run: git clone --depth 1 -b "$UPSTREAM_BRANCH" "$UPSTREAM" "$RUNNER_TEMP/src"
+      - name: Replace tree
+        run: |
+          git config user.name "razer-bot"
+          git config user.email "razer-bot@users.noreply.github.com"
+          git rm -r -q --cached KernelSU .gitmodules 2>/dev/null || true
+          rm -rf KernelSU .gitmodules
+          rsync -a --delete \
+            --exclude '/.git' --exclude '/.github' --exclude '/razer-scripts' --exclude '/README.md' \
+            "$RUNNER_TEMP/src/" ./
+          grep -rl 'CONFIG_LOCALVERSION="-rystX"' arch/arm64/configs | xargs -r sed -i 's/CONFIG_LOCALVERSION="-rystX"/CONFIG_LOCALVERSION="-razer"/'
+          test -f KernelSU/kernel/Makefile
+          grep -q 'CONFIG_KSU_SUSFS=y' arch/arm64/configs/vendor/fog-perf_defconfig
+          test -f fs/susfs.c
+          git add -A
+          git commit -q -m "Restore rystX KernelSU (backslashxx 12107+155) + SUSFS v1.5.5; drop BakaSU"
+          git push origin HEAD:${{ github.ref_name }}
