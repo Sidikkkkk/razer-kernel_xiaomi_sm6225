@@ -156,10 +156,11 @@ def hook_stat():
     )
     must_sub(f, r"(#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\)\n"
                 r"SYSCALL_DEFINE4\(newfstatat)", externs.replace("\\", "\\\\") + r"\1")
-    # newfstatat + fstatat64 share the same body shape
-    must_sub(f, r"(\tstruct kstat stat;\n\tint error;\n\n)(\terror = vfs_fstatat\(dfd, filename, &stat, flag\);)",
-             r"\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\2",
-             count=2)
+    # newfstatat + fstatat64 only (NOT the COMPAT_SYSCALL_DEFINE4 variant)
+    for name in ("newfstatat", "fstatat64"):
+        must_sub(f, r"(\nSYSCALL_DEFINE4\(" + name + r",[^{]*\{\n\tstruct kstat stat;\n\tint error;\n\n+)"
+                    r"(\terror = vfs_fstatat\(dfd, filename, &stat, flag\);)",
+                 r"\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\n\2")
     must_sub(f, r"(SYSCALL_DEFINE2\(newfstat, unsigned int, fd, struct stat __user \*, statbuf\)\n\{\n"
                 r"[^}]*?error = cp_new_stat\(&stat, statbuf\);\n)",
              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n", flags=re.S)
