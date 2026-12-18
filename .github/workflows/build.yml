@@ -6,6 +6,11 @@ on:
       bakasu_ref:
         description: "BakaSU branch/tag (only used while the tree is still unpatched)"
         default: "main"
+      ram_profile:
+        description: "RAM management profile"
+        type: choice
+        options: [lmkd, simplelmk]
+        default: lmkd
       release:
         description: "Publish a GitHub release"
         type: boolean
@@ -63,6 +68,15 @@ jobs:
         run: |
           export PATH="$RUNNER_TEMP/clang/bin:$PATH"
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          FRAGS="$GITHUB_WORKSPACE/razer-scripts/profiles/ram-${{ inputs.ram_profile || 'lmkd' }}.config $GITHUB_WORKSPACE/razer-scripts/profiles/perf.config"
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config $FRAGS
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "=== profile check (DROP = Kconfig silently refused the option) ===" | tee "$GITHUB_WORKSPACE/config-check.txt"
+          for f in $FRAGS; do
+            grep -E '^(CONFIG_[A-Za-z0-9_]+=.*|# CONFIG_[A-Za-z0-9_]+ is not set)$' "$f" | while read -r line; do
+              if grep -qxF "$line" out/.config; then echo "ok   $line"; else echo "DROP $line"; fi
+            done
+          done | tee -a "$GITHUB_WORKSPACE/config-check.txt"
           for cfg in CONFIG_KSU=y CONFIG_KSU_MANUAL_HOOK=y CONFIG_KALLSYMS_ALL=y 'CONFIG_LOCALVERSION="-razer"'; do
             grep -qxF "$cfg" out/.config || { echo "Missing $cfg"; grep -E "${cfg%%=*}" out/.config || true; exit 1; }
           done
@@ -85,7 +99,7 @@ jobs:
         working-directory: ${{ env.SRC }}
         run: |
           STAMP="$(date -u +%Y%m%d-%H%M)"
-          ZIP="razer-fog-BakaSU-${STAMP}.zip"
+          ZIP="razer-fog-BakaSU-${{ inputs.ram_profile || 'lmkd' }}-${STAMP}.zip"
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3 "$RUNNER_TEMP/AnyKernel3"
           rm -rf "$RUNNER_TEMP/AnyKernel3/.git" "$RUNNER_TEMP/AnyKernel3/README.md"
@@ -103,6 +117,7 @@ jobs:
             razer-fog-*.zip
             razer-fog-*.sha256
             build.log
+            config-check.txt
           if-no-files-found: ignore
 
       - name: Publish release
