@@ -1,0 +1,159 @@
+name: Setup BakaSU + SUSFS v2.4.0 (branch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "Branch to create/force-update with BakaSU + SUSFS v2.4.0"
+        default: "bakasu-susfs-v240"
+      bakasu_commit:
+        description: "BakaSU commit to pin as submodule"
+        default: "ed005f8dd0eef218ec2b8b7f06a22004797a9c09"
+      nongki_commit:
+        description: "JackA1ltman/NonGKI_Kernel_Build_2nd commit to pin for susfs_patch_to_4.19.patch"
+        default: "9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b"
+      strict_commit:
+        description: "Abort without pushing if any .rej exists"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout razer repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch pristine rystx-default & SUSFS 1.5.5 revert patch
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          git clone --depth 1 -b rystx-default https://github.com/Sidikkkkk/rystx-kernel_xiaomi_sm6225.git "$RUNNER_TEMP/work"
+          curl -fsSL -o "$RUNNER_TEMP/susfs155.patch" \
+            "https://github.com/Sidikkkkk/rystx-kernel_xiaomi_sm6225/commit/037bb592.patch"
+          curl -fsSL -o "$RUNNER_TEMP/susfs240_419.patch" \
+            "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/${{ inputs.nongki_commit }}/Patches/Patch/susfs_patch_to_4.19.patch"
+          ls -lh "$RUNNER_TEMP/susfs155.patch" "$RUNNER_TEMP/susfs240_419.patch"
+
+      - name: Revert SUSFS v1.5.5 (commit 037bb592)
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set +e
+          git apply -R --reject --whitespace=nowarn "$RUNNER_TEMP/susfs155.patch" 2>&1 | tee "$RUNNER_TEMP/report/revert155.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          find . -name '*.rej' | tee "$RUNNER_TEMP/report/revert155_rejs.txt"
+          for r in $(find . -name '*.rej'); do
+            echo "=== REVERT REJ: $r ===" | tee -a "$RUNNER_TEMP/report/revert155_rejs.txt"
+            cat "$r" | tee -a "$RUNNER_TEMP/report/revert155_rejs.txt"
+          done
+          if [ "$rc" -ne 0 ]; then
+            echo "WARNING: reverting SUSFS 1.5.5 exited $rc (inspect revert155_rejs.txt)"
+          else
+            echo "SUSFS v1.5.5 reverted cleanly!"
+          fi
+
+      - name: Check leftover SUSFS 1.5.5 markers before applying v2.4.0
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          grep -rnE "susfs|SUSFS" --include='*.c' --include='*.h' --exclude-dir=KernelSU --exclude-dir=.git --exclude-dir=Documentation . \
+            > "$RUNNER_TEMP/report/leftover_susfs155.txt" || true
+          echo "Leftover SUSFS lines after revert: $(wc -l < "$RUNNER_TEMP/report/leftover_susfs155.txt")"
+          cat "$RUNNER_TEMP/report/leftover_susfs155.txt" | head -60
+
+      - name: Apply SUSFS v2.4.0 4.19 patch
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set +e
+          patch -p1 --no-backup-if-mismatch -F3 < "$RUNNER_TEMP/susfs240_419.patch" 2>&1 | tee "$RUNNER_TEMP/report/apply240.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "patch exit code: $rc"
+          grep -E "fuzz|FAILED|offset|Hunk" "$RUNNER_TEMP/report/apply240.log" > "$RUNNER_TEMP/report/apply240_fuzz.txt" || true
+          echo "=== Fuzz / FAILED summary ==="
+          cat "$RUNNER_TEMP/report/apply240_fuzz.txt" || true
+          REJS=$(find . -name '*.rej' | sort)
+          : > "$RUNNER_TEMP/report/apply240_rejs.txt"
+          if [ -n "$REJS" ]; then
+            echo "=== REJECTED HUNKS ==="
+            for r in $REJS; do
+              echo ">>> $r" | tee -a "$RUNNER_TEMP/report/apply240_rejs.txt"
+              cat "$r" | tee -a "$RUNNER_TEMP/report/apply240_rejs.txt"
+              base="${r%.rej}"
+              cp --parents "$r" "$RUNNER_TEMP/report/rej_files/" 2>/dev/null || (mkdir -p "$RUNNER_TEMP/report/rej_files/$(dirname "$r")" && cp "$r" "$RUNNER_TEMP/report/rej_files/$r")
+              if [ -f "$base" ]; then
+                mkdir -p "$RUNNER_TEMP/report/rej_files/$(dirname "$base")"
+                cp "$base" "$RUNNER_TEMP/report/rej_files/$base"
+              fi
+            done
+            if [ "${{ inputs.strict_commit }}" = "true" ]; then
+              echo "Stopping because strict_commit=true and rejected hunks exist."
+              exit 1
+            fi
+          else
+            echo "ZERO .rej files from susfs_patch_to_4.19.patch!"
+          fi
+
+      - name: Install BakaSU submodule & apply inline hooks + defconfig
+        if: success()
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          rm -rf KernelSU
+          python3 "$GITHUB_WORKSPACE/razer-scripts/setup_bakasu_susfs.py" "$RUNNER_TEMP/work" || exit 1
+          # Save exact SUSFS_VERSION and verify no manual hooks leaked in
+          grep -E '^#define SUSFS_VERSION' include/linux/susfs.h
+          grep -nE 'CONFIG_KSU|CONFIG_LOCALVERSION' arch/arm64/configs/vendor/fog-perf_defconfig
+
+      - name: Sync patched tree + BakaSU submodule to target branch
+        if: success()
+        run: |
+          git config user.name "razer-bot"
+          git config user.email "razer-bot@users.noreply.github.com"
+          git checkout -B "${{ inputs.target_branch }}"
+          git rm -r -q --cached KernelSU .gitmodules 2>/dev/null || true
+          rm -rf KernelSU .gitmodules
+          rsync -a --delete \
+            --exclude '/.git' --exclude '/.github' --exclude '/razer-scripts' --exclude '/README.md' \
+            --exclude '/KernelSU' \
+            "$RUNNER_TEMP/work/" ./
+          git submodule add https://github.com/Baka-SU/BakaSU KernelSU
+          git -C KernelSU checkout "${{ inputs.bakasu_commit }}"
+          # Ensure build.yml checks out submodules with full history (BakaSU Kbuild requires it)
+          python3 - << 'PY'
+          from pathlib import Path
+          p = Path('.github/workflows/build.yml')
+          t = p.read_text()
+          old = "        uses: actions/checkout@v4\n        with:\n          fetch-depth: 1"
+          new = "        uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          submodules: recursive"
+          assert old in t, "checkout block not found in build.yml"
+          t = t.replace(old, new, 1)
+          t = t.replace(
+              'ZIP="razer-fog-KSU-SUSFS-${STAMP}.zip"',
+              'ZIP="razer-fog-BakaSU-SUSFS-v2.4.0-${STAMP}.zip"',
+          )
+          t = t.replace(
+              'for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y \'CONFIG_LOCALVERSION="-razer"\'; do',
+              'for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y CONFIG_KSU_MULTI_MANAGER_SUPPORT=y \'CONFIG_LOCALVERSION="-razer"\'; do',
+          )
+          t = t.replace(
+              'Linux 4.19.325, KernelSU + SUSFS v1.5.5 (rystX base)',
+              'Linux 4.19.325, BakaSU + SUSFS v2.4.0 (rystX base, no extra tuning)',
+          )
+          p.write_text(t)
+          PY
+          git add -A
+          git commit -q -m "feat: BakaSU (${{ inputs.bakasu_commit }}) + SUSFS v2.4.0 (rystx-default base, no tuning changes)"
+          git push -f origin "HEAD:${{ inputs.target_branch }}"
+
+      - name: Upload patch report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: susfs-v240-patch-report-${{ github.run_number }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: ignore
