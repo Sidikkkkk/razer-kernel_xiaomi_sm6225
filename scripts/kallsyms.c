@@ -828,6 +828,13 @@ static int symbol_valid(struct sym_entry *s)
 	if (ksu_susfs_symbol_hide) {
 		const char * const *p;
 
+		if (!strncmp(sym_name, "ksu_", 4) ||
+		    !strncmp(sym_name, "susfs_", 6) ||
+		    !strncmp(sym_name, "__kcfi_typeid_ksu_", 18) ||
+		    !strncmp(sym_name, "__kcfi_typeid_susfs_", 20) ||
+		    !strncmp(sym_name, "__initcall__kmod_kernelsu", 25))
+			return 0;
+
 		for (p = ksu_susfs_prefixes; *p; p++)
 			if (!strcmp(sym_name, *p))
 				return 0;
