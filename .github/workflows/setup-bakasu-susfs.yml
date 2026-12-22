@@ -125,29 +125,6 @@ jobs:
             "$RUNNER_TEMP/work/" ./
           git submodule add https://github.com/Baka-SU/BakaSU KernelSU
           git -C KernelSU checkout "${{ inputs.bakasu_commit }}"
-          # Ensure build.yml checks out submodules with full history (BakaSU Kbuild requires it)
-          python3 - << 'PY'
-          from pathlib import Path
-          p = Path('.github/workflows/build.yml')
-          t = p.read_text()
-          old = "        uses: actions/checkout@v4\n        with:\n          fetch-depth: 1"
-          new = "        uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          submodules: recursive"
-          assert old in t, "checkout block not found in build.yml"
-          t = t.replace(old, new, 1)
-          t = t.replace(
-              'ZIP="razer-fog-KSU-SUSFS-${STAMP}.zip"',
-              'ZIP="razer-fog-BakaSU-SUSFS-v2.4.0-${STAMP}.zip"',
-          )
-          t = t.replace(
-              'for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y \'CONFIG_LOCALVERSION="-razer"\'; do',
-              'for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y CONFIG_KSU_MULTI_MANAGER_SUPPORT=y \'CONFIG_LOCALVERSION="-razer"\'; do',
-          )
-          t = t.replace(
-              'Linux 4.19.325, KernelSU + SUSFS v1.5.5 (rystX base)',
-              'Linux 4.19.325, BakaSU + SUSFS v2.4.0 (rystX base, no extra tuning)',
-          )
-          p.write_text(t)
-          PY
           git add -A
           git commit -q -m "feat: BakaSU (${{ inputs.bakasu_commit }}) + SUSFS v2.4.0 (rystx-default base, no tuning changes)"
           git push -f origin "HEAD:${{ inputs.target_branch }}"
