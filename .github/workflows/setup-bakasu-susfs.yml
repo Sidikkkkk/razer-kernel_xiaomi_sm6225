@@ -117,7 +117,7 @@ jobs:
           git config user.name "razer-bot"
           git config user.email "razer-bot@users.noreply.github.com"
           git checkout -B "${{ inputs.target_branch }}"
-          git rm -r -q --cached KernelSU .gitmodules 2>/dev/null || true
+          git rm -r -q -f --ignore-unmatch KernelSU .gitmodules
           rm -rf KernelSU .gitmodules
           rsync -a --delete \
             --exclude '/.git' --exclude '/.github' --exclude '/razer-scripts' --exclude '/README.md' \
