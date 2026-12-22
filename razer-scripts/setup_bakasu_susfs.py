@@ -425,6 +425,36 @@ def ensure_jump_label_in_cmdline():
         log(f"ensured <linux/jump_label.h> in {f}")
 
 
+def fix_task_mmu_pagemap():
+    f = "fs/proc/task_mmu.c"
+    if "SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))" in read(f):
+        log(f"{f} pagemap_read SUS_MAP hook already present")
+        return
+    must_sub(
+        f,
+        r"(\t\tret = down_read_killable\(&mm->mmap_sem\);\n"
+        r"\t\tif \(ret\)\n"
+        r"\t\t\tgoto out_free;\n)"
+        r"(\t\tret = walk_page_range\(mm, start_vaddr, end, &pagemap_ops, &pm\);\n)"
+        r"(\t\tup_read\(&mm->mmap_sem\);\n)",
+        r"\1"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        "\t\tvma = find_vma(mm, start_vaddr);\n"
+        "\t\tif (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+        "\t\t\tgoto bypass_orig_flow;\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        r"\2"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        "bypass_orig_flow:\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        r"\3",
+    )
+    rej = ROOT / "fs/proc/task_mmu.c.rej"
+    if rej.exists():
+        rej.unlink()
+    log(f"applied pagemap_read SUS_MAP hook in {f} (resolved 1/1 .rej)")
+
+
 def patch_defconfig():
     lines = DEFCONFIG.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
     # ONLY strip old KSU / SUSFS / LOCALVERSION lines. Touch ZERO other lines!
@@ -478,6 +508,7 @@ def main():
     hook_reboot()
     hook_sys()
     ensure_jump_label_in_cmdline()
+    fix_task_mmu_pagemap()
     patch_defconfig()
     log("ALL BakaSU + SUSFS v2.4.0 inline hooks applied cleanly!")
 
