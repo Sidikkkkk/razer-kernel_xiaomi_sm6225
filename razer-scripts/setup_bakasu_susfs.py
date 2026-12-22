@@ -427,7 +427,7 @@ def ensure_jump_label_in_cmdline():
 
 def fix_task_mmu_pagemap():
     f = "fs/proc/task_mmu.c"
-    if "SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))" in read(f):
+    if "goto bypass_orig_flow;\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\t\tret = walk_page_range(" in read(f):
         log(f"{f} pagemap_read SUS_MAP hook already present")
         return
     must_sub(
