@@ -91,10 +91,12 @@ jobs:
                 cp "$base" "$RUNNER_TEMP/report/rej_files/$base"
               fi
             done
-            if [ "${{ inputs.strict_commit }}" = "true" ]; then
-              echo "Stopping because strict_commit=true and rejected hunks exist."
+            UNEXPECTED_REJS=$(printf '%s\n' $REJS | grep -vxF './fs/proc/task_mmu.c.rej' || true)
+            if [ -n "$UNEXPECTED_REJS" ] && [ "${{ inputs.strict_commit }}" = "true" ]; then
+              echo "Stopping because unexpected rejected hunks exist: $UNEXPECTED_REJS"
               exit 1
             fi
+            echo "Only known reject ./fs/proc/task_mmu.c.rej — will be resolved by setup_bakasu_susfs.py"
           else
             echo "ZERO .rej files from susfs_patch_to_4.19.patch!"
           fi
