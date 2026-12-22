@@ -1,0 +1,160 @@
+name: Build razer kernel (BakaSU + SUSFS v2.4.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch/ref to build"
+        default: "bakasu-susfs-v240"
+      release:
+        description: "Publish a GitHub release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  DEFCONFIG: vendor/fog-perf_defconfig
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repo + BakaSU submodule (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libssl-dev libelf-dev \
+            libncurses5-dev python3 zip unzip curl wget zstd lz4 \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Download Clang 14.0.6 (ZyCromerZ)
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL -o /tmp/clang.tar.gz \
+            "https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C "$RUNNER_TEMP/clang"
+          rm -f /tmp/clang.tar.gz
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -1
+
+      - name: Configure (verify KSU + SUSFS v2.4.0, untouched rystx configs)
+        run: |
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          for cfg in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_SUS_PATH=y \
+            CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+            CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+            CONFIG_KSU_SUSFS_ENABLE_LOG=y \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT=y \
+            CONFIG_KSU_SUSFS_SUS_MAP=y \
+            CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y \
+            CONFIG_KSU_MULTI_MANAGER_SUPPORT=y \
+            CONFIG_KALLSYMS_ALL=y \
+            'CONFIG_LOCALVERSION="-razer"'; do
+            grep -qxF "$cfg" out/.config || { echo "Missing $cfg"; grep -E "^#? ?${cfg%%=*}" out/.config || true; exit 1; }
+          done
+          # Ensure no manual/tracepoint hook accidentally selected
+          grep -qE '^CONFIG_KSU_MANUAL_HOOK=y|^CONFIG_KSU_TRACEPOINT_HOOK=y' out/.config && { echo "ERROR: wrong hook mode"; exit 1; } || true
+          echo "=== Verifying non-KSU configs remain untouched from rystx-default ==="
+          grep -E '^(# )?CONFIG_(PSI|MEMCG|BLK_WBT|LRU_GEN|ZRAM)' out/.config || true
+          echo "Config OK!"
+
+      - name: Compile
+        run: |
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          export KBUILD_BUILD_USER=razer
+          export KBUILD_BUILD_HOST=razer-ci
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- Image.gz 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
+          echo "=== BakaSU / SUSFS summary ==="
+          grep -E "BakaSU|susfs_inline|susfs_feature_check|SUSFS_VERSION" "$GITHUB_WORKSPACE/build.log" | head -30 || true
+          if [ -f out/System.map ]; then
+            echo "susfs_ symbols: $(grep -c ' susfs_' out/System.map || true)"
+            echo "ksu_   symbols: $(grep -c ' ksu_' out/System.map || true)"
+          fi
+
+      - name: Package AnyKernel3 zip
+        id: package
+        run: |
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          ZIP="razer-fog-BakaSU-SUSFS-v2.4.0-${STAMP}.zip"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 "$RUNNER_TEMP/AnyKernel3"
+          rm -rf "$RUNNER_TEMP/AnyKernel3/.git" "$RUNNER_TEMP/AnyKernel3/README.md"
+          cp out/arch/arm64/boot/Image.gz "$RUNNER_TEMP/AnyKernel3/Image.gz"
+          cat << 'EOF' > "$RUNNER_TEMP/AnyKernel3/anykernel.sh"
+          ### AnyKernel3 Ramdisk Mod Script
+          ## razer kernel - Redmi 10C (fog/rain/wind)
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=razer kernel (Linux 4.19.325 | BakaSU + SUSFS v2.4.0)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=fog
+          device.name2=rain
+          device.name3=wind
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          ### AnyKernel install
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print " ";
+          ui_print "  razer kernel for Redmi 10C (fog/rain/wind)";
+          ui_print "  Linux 4.19.325 | BakaSU + SUSFS v2.4.0";
+          ui_print " ";
+
+          split_boot;
+          flash_boot;
+          EOF
+          (cd "$RUNNER_TEMP/AnyKernel3" && zip -r9 "$GITHUB_WORKSPACE/$ZIP" . -x '*.git*')
+          sha256sum "$ZIP" | tee "$ZIP.sha256"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: razer-fog-bakasu-susfs-${{ github.run_number }}
+          path: |
+            razer-fog-*.zip
+            razer-fog-*.sha256
+            build.log
+            out/.config
+          if-no-files-found: ignore
+
+      - name: Publish release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="razer-fog-bakasu-susfs-${{ github.run_number }}"
+          gh release create "$TAG" razer-fog-*.zip razer-fog-*.sha256 \
+            --title "razer fog BakaSU + SUSFS v2.4.0 #${{ github.run_number }}" \
+            --notes "razer kernel for Redmi 10C (fog/rain/wind) - Linux 4.19.325, BakaSU + SUSFS v2.4.0 (rystx-default base, no extra tuning)"
