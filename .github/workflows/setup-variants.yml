@@ -1,0 +1,131 @@
+name: Setup Variant Branches (OOS/COS, MYUI, MIUI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Which variant(s) to set up"
+        type: choice
+        options: [all, port-oos-cos, port-myui, miui]
+        default: all
+      bakasu_commit:
+        description: "BakaSU commit to pin as submodule"
+        default: "ed005f8dd0eef218ec2b8b7f06a22004797a9c09"
+      nongki_commit:
+        description: "JackA1ltman/NonGKI_Kernel_Build_2nd commit for susfs_patch_to_4.19.patch"
+        default: "9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b"
+
+permissions:
+  contents: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: port-oos-cos
+            upstream_branch: rystx-re-port-cos
+            localversion: -razer-oos-cos
+          - branch: port-myui
+            upstream_branch: rystx-re-port-myui
+            localversion: -razer-myui
+          - branch: miui
+            upstream_branch: rystx-re-miui-port-2
+            localversion: -razer-miui
+    steps:
+      - name: Filter selected variant
+        id: filter
+        run: |
+          if [ "${{ inputs.variant }}" = "all" ] || [ "${{ inputs.variant }}" = "${{ matrix.branch }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout razer repo (main scripts)
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Fetch upstream variant & SUSFS v2.4.0 patch
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          git clone --depth 1 -b "${{ matrix.upstream_branch }}" \
+            https://github.com/Sidikkkkk/rystx-kernel_xiaomi_sm6225.git "$RUNNER_TEMP/work"
+          curl -fsSL -o "$RUNNER_TEMP/susfs240_419.patch" \
+            "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/${{ inputs.nongki_commit }}/Patches/Patch/susfs_patch_to_4.19.patch"
+          test ! -f "$RUNNER_TEMP/work/fs/susfs.c" || { echo "ERROR: unexpected existing fs/susfs.c"; exit 1; }
+
+      - name: Apply SUSFS v2.4.0 4.19 patch
+        if: steps.filter.outputs.run == 'true'
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set +e
+          patch -p1 --no-backup-if-mismatch -F3 < "$RUNNER_TEMP/susfs240_419.patch" 2>&1 | tee "$RUNNER_TEMP/report/apply240.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "patch exit code: $rc"
+          grep -E "fuzz|FAILED|offset|Hunk" "$RUNNER_TEMP/report/apply240.log" > "$RUNNER_TEMP/report/apply240_fuzz.txt" || true
+          REJS=$(find . -name '*.rej' | sort)
+          : > "$RUNNER_TEMP/report/apply240_rejs.txt"
+          if [ -n "$REJS" ]; then
+            echo "=== REJECTED HUNKS (${{ matrix.branch }}) ==="
+            for r in $REJS; do
+              echo ">>> $r" | tee -a "$RUNNER_TEMP/report/apply240_rejs.txt"
+              cat "$r" | tee -a "$RUNNER_TEMP/report/apply240_rejs.txt"
+              base="${r%.rej}"
+              mkdir -p "$RUNNER_TEMP/report/rej_files/$(dirname "$r")"
+              cp "$r" "$RUNNER_TEMP/report/rej_files/$r"
+              [ -f "$base" ] && cp "$base" "$RUNNER_TEMP/report/rej_files/$base"
+            done
+            UNEXPECTED=$(printf '%s\n' $REJS | grep -vxF './fs/proc/task_mmu.c.rej' || true)
+            if [ -n "$UNEXPECTED" ]; then
+              echo "Stopping: unexpected rejects: $UNEXPECTED"
+              exit 1
+            fi
+            echo "Only known reject ./fs/proc/task_mmu.c.rej — will be resolved by setup_variant.py"
+          else
+            echo "ZERO .rej files!"
+          fi
+
+      - name: Apply BakaSU + SUSFS v2.4.0 inline hooks + kallsyms hide + configs
+        if: steps.filter.outputs.run == 'true'
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          rm -rf KernelSU
+          python3 "$GITHUB_WORKSPACE/razer-scripts/setup_variant.py" \
+            "$RUNNER_TEMP/work" "${{ matrix.localversion }}"
+          grep -E '^#define SUSFS_VERSION' include/linux/susfs.h
+          grep -nE 'CONFIG_LOCALVERSION|CONFIG_FAKE_UNAME' arch/arm64/configs/vendor/xiaomi/fog.config
+
+      - name: Push clean branch (without touching .github/workflows)
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          git config user.name "razer-bot"
+          git config user.email "razer-bot@users.noreply.github.com"
+          git checkout -B "${{ matrix.branch }}"
+          git rm -r -q -f --ignore-unmatch KernelSU .gitmodules
+          rm -rf KernelSU .gitmodules
+          rsync -a --delete \
+            --exclude '/.git' --exclude '/.github' --exclude '/razer-scripts' --exclude '/README.md' \
+            --exclude '/KernelSU' \
+            "$RUNNER_TEMP/work/" ./
+          git submodule add https://github.com/Baka-SU/BakaSU KernelSU
+          git -C KernelSU checkout "${{ inputs.bakasu_commit }}"
+          git add -A
+          git commit -q -m "feat(${{ matrix.branch }}): ${{ matrix.upstream_branch }} base + BakaSU (${{ inputs.bakasu_commit }}) + SUSFS v2.4.0 + kallsyms hide"
+          git push -f origin "HEAD:${{ matrix.branch }}"
+
+      - name: Upload patch report
+        if: always() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: patch-report-${{ matrix.branch }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: ignore
