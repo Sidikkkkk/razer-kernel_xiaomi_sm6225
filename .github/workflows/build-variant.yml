@@ -1,0 +1,221 @@
+name: Build razer Variant (OOS/COS, MYUI, MIUI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Which variant(s) to build"
+        type: choice
+        options: [all, port-oos-cos, port-myui, miui]
+        default: all
+      release:
+        description: "Publish GitHub Releases"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: port-oos-cos
+            label: OOS-COS13
+            localversion: -razer-oos-cos
+            tag: v2.4.0-port-oos-cos
+            desc: "OxygenOS / ColorOS 13.1 Port (Oplus nodes/nandswap/EROFS, DT2W bridge, PSI+MEMCG, ZRAM_WRITEBACK, UNICODE, Boeffla WL, Danda fixes)"
+          - branch: port-myui
+            label: MYUI65-A14
+            localversion: -razer-myui
+            tag: v2.4.0-port-myui
+            desc: "MYUI 6.5 Android 14 Port (0 Oplus, native smaps fix, thermal fixes, FAKE_UNAME_5_10, PSI+MEMCG, ZRAM_WRITEBACK, EROFS, UNICODE, BORE-Lite, Boeffla WL, Danda fixes)"
+          - branch: miui
+            label: MIUI
+            localversion: -razer-miui
+            tag: v2.4.0-miui
+            desc: "MIUI / HyperOS (PSR-LMK + MEMCG, LZ4KDR ZRAM, display/fence fixes, custom refresh rate override, FAKE_UNAME_5_10)"
+    steps:
+      - name: Filter selected variant
+        id: filter
+        run: |
+          if [ "${{ inputs.variant }}" = "all" ] || [ "${{ inputs.variant }}" = "${{ matrix.branch }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout variant branch + BakaSU submodule (full history)
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install build dependencies
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libssl-dev libelf-dev \
+            libncurses5-dev python3 zip unzip curl wget zstd lz4 \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Download Clang 14.0.6 (ZyCromerZ)
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL -o /tmp/clang.tar.gz \
+            "https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C "$RUNNER_TEMP/clang"
+          rm -f /tmp/clang.tar.gz
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -1
+
+      - name: Configure (${{ matrix.branch }})
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            stock_defconfig vendor/xiaomi/fog.config vendor/ksu.config
+          for cfg in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_SUS_PATH=y \
+            CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+            CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+            CONFIG_KSU_SUSFS_ENABLE_LOG=y \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT=y \
+            CONFIG_KSU_SUSFS_SUS_MAP=y \
+            CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y \
+            CONFIG_KSU_MULTI_MANAGER_SUPPORT=y \
+            CONFIG_KALLSYMS_ALL=y \
+            CONFIG_OVERLAY_FS=y \
+            'CONFIG_LOCALVERSION="${{ matrix.localversion }}"'; do
+            grep -qxF "$cfg" out/.config || { echo "Missing $cfg"; grep -E "^#? ?${cfg%%=*}" out/.config || true; exit 1; }
+          done
+          grep -qE '^CONFIG_KSU_MANUAL_HOOK=y|^CONFIG_KSU_TRACEPOINT_HOOK=y' out/.config && { echo "ERROR: wrong hook mode"; exit 1; } || true
+          # Variant-specific sanity checks
+          if [ "${{ matrix.branch }}" = "port-oos-cos" ]; then
+            for cfg in CONFIG_OPLUS=y CONFIG_OPLUS_NANDSWAP=y CONFIG_OPLUS_FEATURE_EROFS=y CONFIG_PSI=y CONFIG_MEMCG=y CONFIG_UNICODE=y CONFIG_ANDROID_VENDOR_HOOKS=y; do
+              grep -qxF "$cfg" out/.config || { echo "Missing COS cfg: $cfg"; exit 1; }
+            done
+          elif [ "${{ matrix.branch }}" = "port-myui" ]; then
+            for cfg in CONFIG_FAKE_UNAME_5_10=y CONFIG_EROFS_FS=y CONFIG_PSI=y CONFIG_MEMCG=y CONFIG_UNICODE=y CONFIG_ZRAM_WRITEBACK=y; do
+              grep -qxF "$cfg" out/.config || { echo "Missing MYUI cfg: $cfg"; exit 1; }
+            done
+            grep -q "CONFIG_OPLUS" out/.config && { echo "ERROR: unexpected CONFIG_OPLUS in MYUI!"; exit 1; } || true
+          elif [ "${{ matrix.branch }}" = "miui" ]; then
+            for cfg in CONFIG_MEMCG=y CONFIG_FAKE_UNAME_5_10=y; do
+              grep -qxF "$cfg" out/.config || { echo "Missing MIUI cfg: $cfg"; exit 1; }
+            done
+          fi
+          echo "Config OK (${{ matrix.branch }})!"
+
+      - name: Compile (${{ matrix.branch }})
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          export KBUILD_BUILD_USER=razer
+          export KBUILD_BUILD_HOST=razer-${{ matrix.branch }}
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- Image.gz 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
+          grep -E "BakaSU|susfs_inline|SUSFS_VERSION" "$GITHUB_WORKSPACE/build.log" | head -30 || true
+          echo "susfs_ symbols: $(grep -c ' susfs_' out/System.map || true)"
+          echo "ksu_   symbols: $(grep -c ' ksu_' out/System.map || true)"
+
+      - name: Package AnyKernel3 zip
+        if: steps.filter.outputs.run == 'true'
+        id: package
+        run: |
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          ZIP="razer-fog-${{ matrix.label }}-BakaSU-SUSFS-v2.4.0-${STAMP}.zip"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 "$RUNNER_TEMP/AnyKernel3"
+          rm -rf "$RUNNER_TEMP/AnyKernel3/.git" "$RUNNER_TEMP/AnyKernel3/README.md"
+          cp out/arch/arm64/boot/Image.gz "$RUNNER_TEMP/AnyKernel3/Image.gz"
+          cat << 'EOF' > "$RUNNER_TEMP/AnyKernel3/anykernel.sh"
+          ### AnyKernel3 Ramdisk Mod Script
+          ## razer kernel - Redmi 10C (fog/rain/wind)
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=razer kernel __LABEL__ (Linux 4.19.325 | BakaSU + SUSFS v2.4.0)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=fog
+          device.name2=rain
+          device.name3=wind
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          ### AnyKernel install
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print " ";
+          ui_print "  razer kernel (__LABEL__) for Redmi 10C (fog/rain/wind)";
+          ui_print "  Linux 4.19.325 | BakaSU + SUSFS v2.4.0";
+          ui_print " ";
+
+          split_boot;
+          flash_boot;
+          EOF
+          sed -i "s/__LABEL__/${{ matrix.label }}/g" "$RUNNER_TEMP/AnyKernel3/anykernel.sh"
+          (cd "$RUNNER_TEMP/AnyKernel3" && zip -r9 "$GITHUB_WORKSPACE/$ZIP" . -x '*.git*')
+          sha256sum "$ZIP" | tee "$ZIP.sha256"
+
+      - name: Upload artifacts
+        if: always() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: razer-fog-${{ matrix.branch }}-${{ github.run_number }}
+          path: |
+            razer-fog-*.zip
+            razer-fog-*.sha256
+            build.log
+            out/.config
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.release && steps.filter.outputs.run == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ matrix.tag }}"
+          ZIP="${{ steps.package.outputs.zip }}"
+          SHA="$(awk '{print $1}' "${ZIP}.sha256")"
+          NOTES="razer kernel [${{ matrix.label }}] for Redmi 10C (fog/rain/wind, SM6225) — Linux 4.19.325
+
+          ${{ matrix.desc }}
+
+          Common stack:
+          - BakaSU v1.0.0-ed005f8d (git submodule, Multi-Manager: KernelSU Official, KOWSU, BakaSU)
+          - SUSFS v2.4.0 (NON-GKI) with all 10 features (including pagemap_read SUS_MAP)
+          - Prefix-based symbol hiding in scripts/kallsyms.c (ksu_*, susfs_*, __kcfi_typeid_*, __initcall__kmod_kernelsu*)
+          - Branch: ${{ matrix.branch }} | LOCALVERSION=${{ matrix.localversion }}
+          - SHA256: ${SHA}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag || true
+          fi
+          gh release create "$TAG" "$ZIP" "${ZIP}.sha256" \
+            --target "${{ matrix.branch }}" \
+            --title "razer kernel fog [${{ matrix.label }}] — BakaSU + SUSFS v2.4.0" \
+            --notes "$NOTES"
