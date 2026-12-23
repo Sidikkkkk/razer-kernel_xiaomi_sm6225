@@ -38,7 +38,7 @@ jobs:
             label: MIUI
             localversion: -razer-miui
             tag: v2.4.0-miui
-            desc: "MIUI / HyperOS (PSR-LMK + MEMCG, LZ4KDR ZRAM, display/fence fixes, custom refresh rate override, FAKE_UNAME_5_10)"
+            desc: "MIUI / HyperOS (from rystx-re-miui-fix: TAGLMK + PSI, LZ4KDR ZRAM_MULTI_COMP, C3Q/PCC/DMABUF display fixes, SCHED_CASS, FAKE_UNAME_5_10)"
     steps:
       - name: Filter selected variant
         id: filter
@@ -112,7 +112,7 @@ jobs:
             done
             grep -q "CONFIG_OPLUS" out/.config && { echo "ERROR: unexpected CONFIG_OPLUS in MYUI!"; exit 1; } || true
           elif [ "${{ matrix.branch }}" = "miui" ]; then
-            for cfg in CONFIG_MEMCG=y CONFIG_FAKE_UNAME_5_10=y; do
+            for cfg in CONFIG_ANDROID_TAGLMK=y CONFIG_ZRAM_DEF_COMP_LZ4KDR=y CONFIG_PSI=y CONFIG_FAKE_UNAME_5_10=y; do
               grep -qxF "$cfg" out/.config || { echo "Missing MIUI cfg: $cfg"; exit 1; }
             done
           fi
