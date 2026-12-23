@@ -9,21 +9,23 @@
 #include <linux/ptrace.h>
 #include <linux/slab.h>
 #include <linux/pagemap.h>
+#include <linux/mm_inline.h>
 #include <linux/mempolicy.h>
 #include <linux/rmap.h>
 #include <linux/swap.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/swapops.h>
 #include <linux/mmu_notifier.h>
 #include <linux/page_idle.h>
 #include <linux/shmem_fs.h>
 #include <linux/uaccess.h>
 #include <linux/pkeys.h>
-#include <linux/mm_inline.h>
-
 #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
 #include <linux/susfs_def.h>
 #endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
+#include <linux/taglmk.h>
+
 #include <asm/elf.h>
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
@@ -182,7 +184,7 @@ static void vma_stop(struct proc_maps_private *priv)
 	struct mm_struct *mm = priv->mm;
 
 	release_task_mempolicy(priv);
-	up_read(&mm->mmap_sem);
+	mmap_read_unlock(mm);
 	mmput(mm);
 }
 
@@ -220,7 +222,7 @@ static void *m_start(struct seq_file *m, loff_t *ppos)
 	if (!mm || !mmget_not_zero(mm))
 		return NULL;
 
-	if (down_read_killable(&mm->mmap_sem)) {
+	if (mmap_read_lock_killable(mm)) {
 		mmput(mm);
 		return ERR_PTR(-EINTR);
 	}
@@ -565,19 +567,16 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
 		 * program uses newlines in its paths then it can kick rocks.
 		 */
 		if (size > 1) {
-			const int inlen = size - 1;
-			int outlen = inlen;
 			char *p;
 
-			p = d_path_outlen(&file->f_path, buf, &outlen);
+			p = d_path(&file->f_path, buf, size);
 			if (!IS_ERR(p)) {
 				size_t len;
 
-				if (outlen != inlen)
-					len = inlen - outlen - 1;
-				else
-					len = strlen(p);
-				memmove(buf, p, len);
+				/* Minus one to exclude the NUL character */
+				len = size - (p - buf) - 1;
+				if (likely(p > buf))
+					memmove(buf, p, len);
 				buf[len] = '\n';
 				seq_commit(m, len + 1);
 				return;
@@ -688,12 +687,13 @@ struct mem_size_stats {
 	u64 pss;
 	u64 pss_locked;
 	u64 swap_pss;
+	bool check_shmem_swap;
 };
 
 static void smaps_account(struct mem_size_stats *mss, struct page *page,
 		bool compound, bool young, bool dirty, bool locked)
 {
-	int i, nr = compound ? compound_nr(page) : 1;
+	int i, nr = compound ? 1 << compound_order(page) : 1;
 	unsigned long size = nr * PAGE_SIZE;
 
 	if (PageAnon(page)) {
@@ -752,27 +752,15 @@ static int smaps_pte_hole(unsigned long addr, unsigned long end,
 		struct mm_walk *walk)
 {
 	struct mem_size_stats *mss = walk->private;
-	struct vm_area_struct *vma = walk->vma;
 
-	mss->swap += shmem_partial_swap_usage(walk->vma->vm_file->f_mapping,
-					      linear_page_index(vma, addr),
-					      linear_page_index(vma, end));
+	mss->swap += shmem_partial_swap_usage(
+			walk->vma->vm_file->f_mapping, addr, end);
 
 	return 0;
 }
 #else
 #define smaps_pte_hole		NULL
 #endif /* CONFIG_SHMEM */
-
-static void smaps_pte_hole_lookup(unsigned long addr, struct mm_walk *walk)
-{
-#ifdef CONFIG_SHMEM
-	if (walk->ops->pte_hole) {
-		/* depth is not used */
-		smaps_pte_hole(addr, addr + PAGE_SIZE, walk);
-	}
-#endif
-}
 
 static void smaps_pte_entry(pte_t *pte, unsigned long addr,
 		struct mm_walk *walk)
@@ -804,8 +792,18 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
 			page = migration_entry_to_page(swpent);
 		else if (is_device_private_entry(swpent))
 			page = device_private_entry_to_page(swpent);
-	} else {
-		smaps_pte_hole_lookup(addr, walk);
+	} else if (unlikely(IS_ENABLED(CONFIG_SHMEM) && mss->check_shmem_swap
+							&& pte_none(*pte))) {
+		page = find_get_entry(vma->vm_file->f_mapping,
+						linear_page_index(vma, addr));
+		if (!page)
+			return;
+
+		if (xa_is_value(page))
+			mss->swap += PAGE_SIZE;
+		else
+			put_page(page);
+
 		return;
 	}
 
@@ -998,6 +996,8 @@ static void smap_gather_stats(struct vm_area_struct *vma,
 			     struct mem_size_stats *mss)
 {
 #ifdef CONFIG_SHMEM
+	/* In case of smaps_rollup, reset the value from previous vma */
+	mss->check_shmem_swap = false;
 	if (vma->vm_file && shmem_mapping(vma->vm_file->f_mapping)) {
 		/*
 		 * For shared or readonly shmem mappings we know that all
@@ -1015,6 +1015,7 @@ static void smap_gather_stats(struct vm_area_struct *vma,
 					!(vma->vm_flags & VM_WRITE)) {
 			mss->swap += shmem_swapped;
 		} else {
+			mss->check_shmem_swap = true;
 			walk_page_vma(vma, &smaps_shmem_walk_ops, mss);
 			return;
 		}
@@ -1072,6 +1073,7 @@ static int show_smap(struct seq_file *m, void *v)
 	if (vma_get_anon_name(vma)) {
 		seq_puts(m, "Name:           ");
 		seq_print_vma_name(m, vma);
+		seq_putc(m, '\n');
 	}
 
 	SEQ_PUT_DEC("Size:           ", vma->vm_end - vma->vm_start);
@@ -1113,7 +1115,7 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 
 	memset(&mss, 0, sizeof(mss));
 
-	ret = down_read_killable(&mm->mmap_sem);
+	ret = mmap_read_lock_killable(mm);
 	if (ret)
 		goto out_put_mm;
 
@@ -1136,12 +1138,13 @@ bypass_orig_flow:
 
 	show_vma_header_prefix(m, priv->mm->mmap ? priv->mm->mmap->vm_start : 0,
 			       last_vma_end, 0, 0, 0, 0);
+	seq_pad(m, ' ');
 	seq_puts(m, "[rollup]\n");
 
 	__show_smap(m, &mss);
 
 	release_task_mempolicy(priv);
-	up_read(&mm->mmap_sem);
+	mmap_read_unlock(mm);
 
 out_put_mm:
 	mmput(mm);
@@ -1407,12 +1410,13 @@ static ssize_t clear_refs_write(struct file *file, const char __user *buf,
 		return -ESRCH;
 	mm = get_task_mm(task);
 	if (mm) {
+		struct mmu_notifier_range range;
 		struct clear_refs_private cp = {
 			.type = type,
 		};
 
 		if (type == CLEAR_REFS_MM_HIWATER_RSS) {
-			if (down_write_killable(&mm->mmap_sem)) {
+			if (mmap_write_lock_killable(mm)) {
 				count = -EINTR;
 				goto out_mm;
 			}
@@ -1422,11 +1426,11 @@ static ssize_t clear_refs_write(struct file *file, const char __user *buf,
 			 * resident set size to this mm's current rss value.
 			 */
 			reset_mm_hiwater_rss(mm);
-			up_write(&mm->mmap_sem);
+			mmap_write_unlock(mm);
 			goto out_mm;
 		}
 
-		if (down_read_killable(&mm->mmap_sem)) {
+		if (mmap_read_lock_killable(mm)) {
 			count = -EINTR;
 			goto out_mm;
 		}
@@ -1435,8 +1439,8 @@ static ssize_t clear_refs_write(struct file *file, const char __user *buf,
 			for (vma = mm->mmap; vma; vma = vma->vm_next) {
 				if (!(vma->vm_flags & VM_SOFTDIRTY))
 					continue;
-				up_read(&mm->mmap_sem);
-				if (down_write_killable(&mm->mmap_sem)) {
+				mmap_read_unlock(mm);
+				if (mmap_write_lock_killable(mm)) {
 					count = -EINTR;
 					goto out_mm;
 				}
@@ -1455,24 +1459,27 @@ static ssize_t clear_refs_write(struct file *file, const char __user *buf,
 					 * failed like if
 					 * get_proc_task() fails?
 					 */
-					up_write(&mm->mmap_sem);
+					mmap_write_unlock(mm);
 					goto out_mm;
 				}
 				for (vma = mm->mmap; vma; vma = vma->vm_next) {
 					vma->vm_flags &= ~VM_SOFTDIRTY;
 					vma_set_page_prot(vma);
 				}
-				downgrade_write(&mm->mmap_sem);
+				mmap_write_downgrade(mm);
 				break;
 			}
-			mmu_notifier_invalidate_range_start(mm, 0, -1);
+
+			mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0,
+						NULL, mm, 0, -1UL);
+			mmu_notifier_invalidate_range_start(&range);
 		}
 		walk_page_range(mm, 0, mm->highest_vm_end, &clear_refs_walk_ops,
 				&cp);
 		if (type == CLEAR_REFS_SOFT_DIRTY)
-			mmu_notifier_invalidate_range_end(mm, 0, -1);
+			mmu_notifier_invalidate_range_end(&range);
 		tlb_finish_mmu(&tlb, 0, -1);
-		up_read(&mm->mmap_sem);
+		mmap_read_unlock(mm);
 out_mm:
 		mmput(mm);
 	}
@@ -1836,7 +1843,7 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 		/* overflow ? */
 		if (end < start_vaddr || end > end_vaddr)
 			end = end_vaddr;
-		ret = down_read_killable(&mm->mmap_sem);
+		ret = mmap_read_lock_killable(mm);
 		if (ret)
 			goto out_free;
 #ifdef CONFIG_KSU_SUSFS_SUS_MAP
@@ -1848,7 +1855,7 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 bypass_orig_flow:
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
-		up_read(&mm->mmap_sem);
+		mmap_read_unlock(mm);
 		start_vaddr = end;
 
 		len = min(count, PM_ENTRY_BYTES * pm.pos);
@@ -1900,173 +1907,255 @@ const struct file_operations proc_pagemap_operations = {
 };
 #endif /* CONFIG_PROC_PAGE_MONITOR */
 
-#ifdef CONFIG_PROCESS_RECLAIM
-enum reclaim_type {
-	RECLAIM_FILE,
-	RECLAIM_ANON,
-	RECLAIM_ALL,
+#ifdef CONFIG_ANDROID_TAGLMK
+
+/*
+ * TAGLMK independent Android reclaim driver
+ * =========================================
+ *
+ * A self contained, per address space reclaimer.  It exists so the TAGLMK core
+ * can take memory back from a task without killing it, and so userspace can ask
+ * for the same thing through /proc/<pid>/reclaim.
+ *
+ * Anonymous pages are isolated and pushed through shrink_page_list(), which on
+ * Android means they end up compressed in ZRAM.  File pages are only moved to
+ * the inactive list: discarding them would shrink the active file LRU that both
+ * vmscan and lmkd read as their health signal, and they are cheap to fetch from
+ * flash again anyway.
+ *
+ * Pages shared with another process are always left alone.  On Android most of
+ * those come from zygote, so swapping them out would penalise every application
+ * at once instead of the one we were asked about.
+ *
+ * The walk only ever clears young bits, so it needs no per entry TLB
+ * invalidation; a single flush_tlb_mm() once the walk is over is enough.  The
+ * actual unmapping, and the invalidation that needs, happens later inside
+ * shrink_page_list() -> try_to_unmap().
+ */
+
+/**
+ * struct taglmk_reclaim_walk - state carried through one reclaim walk
+ * @type: Which mappings the caller asked us to act upon.
+ * @nr_to_reclaim: Stop once this many pages have been reclaimed.  Zero means
+ *	walk the whole address space.
+ * @stat: Running tally, handed back to the caller when the walk ends.
+ */
+struct taglmk_reclaim_walk {
+	enum taglmk_reclaim_type	type;
+	unsigned long			nr_to_reclaim;
+	struct taglmk_reclaim_stat	stat;
 };
 
-static int deactivate_pte_range(pmd_t *pmd, unsigned long addr,
-				unsigned long end, struct mm_walk *walk)
+/* What taglmk_handle_pmd() leaves for the caller to do. */
+enum taglmk_pmd_result {
+	TAGLMK_PMD_HANDLED,	/* this pmd needs no further attention */
+	TAGLMK_PMD_WALK_PTES,	/* carry on at the pte level */
+};
+
+static bool taglmk_budget_met(const struct taglmk_reclaim_walk *ctl)
 {
-	pte_t *orig_pte, *pte, ptent;
-	spinlock_t *ptl;
-	struct page *page;
+	if (!ctl->nr_to_reclaim)
+		return false;
+
+	/*
+	 * Deactivations count towards the budget.  They are the whole of the
+	 * work a file pass does, since nothing there is ever handed to
+	 * reclaim_pages(), so a caller that asked for a bounded amount of work
+	 * would otherwise walk the entire address space before noticing it was
+	 * already done.
+	 */
+	return ctl->stat.nr_reclaimed + ctl->stat.nr_deactivated >=
+	       ctl->nr_to_reclaim;
+}
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+/**
+ * taglmk_handle_pmd - act on a pmd mapped transparent huge page
+ * @ctl: Walk state.
+ * @walk: Walker the callback was invoked with.
+ * @pmd: The pmd to look at.
+ * @addr: First address covered by this walk step.
+ * @end: One past the last address covered by this walk step.
+ * @isolated: List collecting anonymous pages for the shrink pass.
+ * @nr_isolated: Running count of pages on @isolated.
+ *
+ * Return: %TAGLMK_PMD_HANDLED when there is nothing left to do for this pmd,
+ * %TAGLMK_PMD_WALK_PTES when the caller should descend to the pte level.
+ */
+static enum taglmk_pmd_result taglmk_handle_pmd(struct taglmk_reclaim_walk *ctl,
+						struct mm_walk *walk,
+						pmd_t *pmd, unsigned long addr,
+						unsigned long end,
+						struct list_head *isolated,
+						unsigned int *nr_isolated)
+{
 	struct vm_area_struct *vma = walk->vma;
-	struct mm_struct *mm = vma->vm_mm;
-	unsigned long next = pmd_addr_end(addr, end);
+	struct page *page;
+	spinlock_t *ptl;
 
 	ptl = pmd_trans_huge_lock(pmd, vma);
-	if (ptl) {
-		if (!pmd_present(*pmd))
-			goto huge_unlock;
+	if (!ptl)
+		return TAGLMK_PMD_WALK_PTES;
 
-		if (is_huge_zero_pmd(*pmd))
-			goto huge_unlock;
+	if (!pmd_present(*pmd) || is_huge_zero_pmd(*pmd))
+		goto unlock;
 
-		page = pmd_page(*pmd);
-		if (page_mapcount(page) > 1)
-			goto huge_unlock;
+	page = pmd_page(*pmd);
 
-		if (next - addr != HPAGE_PMD_SIZE) {
-			int err;
+	/* Shared with another process: not ours to reclaim. */
+	if (page_mapcount(page) > 1)
+		goto unlock;
 
-			get_page(page);
-			spin_unlock(ptl);
-			lock_page(page);
-			err = split_huge_page(page);
-			unlock_page(page);
-			put_page(page);
-			if (!err)
-				goto regular_page;
-			return 0;
-		}
+	/*
+	 * The huge page reaches past the range we were asked about, so it
+	 * cannot be handled as a whole.  Split it and let the caller deal with
+	 * the parts that are in range.  Collapsing a THP is never cheap, hence
+	 * the check: a split is only paid for when the page really is only
+	 * partially ours.
+	 */
+	if (end - addr != HPAGE_PMD_SIZE) {
+		int err;
+
+		get_page(page);
+		spin_unlock(ptl);
+		lock_page(page);
+		err = split_huge_page(page);
+		unlock_page(page);
+		put_page(page);
+
+		return err ? TAGLMK_PMD_HANDLED : TAGLMK_PMD_WALK_PTES;
+	}
+
+	if (page_is_file_cache(page)) {
+		if (ctl->type == TAGLMK_RECLAIM_ANON)
+			goto unlock;
 
 		pmdp_test_and_clear_young(vma, addr, pmd);
 		deactivate_page(page);
-huge_unlock:
-		spin_unlock(ptl);
-		return 0;
+		ctl->stat.nr_scanned += HPAGE_PMD_NR;
+		ctl->stat.nr_deactivated += HPAGE_PMD_NR;
+		goto unlock;
 	}
 
-	if (pmd_trans_unstable(pmd))
-		return 0;
+	if (ctl->type == TAGLMK_RECLAIM_FILE)
+		goto unlock;
 
-regular_page:
-	orig_pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
-	for (pte = orig_pte; addr < end; pte++, addr += PAGE_SIZE) {
-		ptent = *pte;
+	if (isolate_lru_page(page))
+		goto unlock;
 
-		if (!pte_present(ptent))
-			continue;
+	ctl->stat.nr_scanned += HPAGE_PMD_NR;
+	list_add(&page->lru, isolated);
+	*nr_isolated += HPAGE_PMD_NR;
+unlock:
+	spin_unlock(ptl);
+	return TAGLMK_PMD_HANDLED;
+}
+#else /* !CONFIG_TRANSPARENT_HUGEPAGE */
+static enum taglmk_pmd_result taglmk_handle_pmd(struct taglmk_reclaim_walk *ctl,
+						struct mm_walk *walk,
+						pmd_t *pmd, unsigned long addr,
+						unsigned long end,
+						struct list_head *isolated,
+						unsigned int *nr_isolated)
+{
+	return TAGLMK_PMD_WALK_PTES;
+}
+#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
 
-		page = _vm_normal_page(vma, addr, ptent, true);
-		if (!page)
-			continue;
-
-		if (PageTransCompound(page))  {
-			if (page_mapcount(page) != 1)
-				break;
-			get_page(page);
-			if (!trylock_page(page)) {
-				put_page(page);
-				break;
-			}
-			pte_unmap_unlock(orig_pte, ptl);
-			if (split_huge_page(page)) {
-				unlock_page(page);
-				put_page(page);
-				pte_offset_map_lock(mm, pmd, addr, &ptl);
-				break;
-			}
-			unlock_page(page);
-			put_page(page);
-			pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
-			pte--;
-			addr -= PAGE_SIZE;
-			continue;
-		}
-
-		VM_BUG_ON_PAGE(PageTransCompound(page), page);
-
-		if (page_mapcount(page) > 1)
-			continue;
+/**
+ * taglmk_handle_page - act on one small candidate page
+ * @ctl: Walk state.
+ * @vma: VMA the page is mapped in.
+ * @addr: Address @pte maps.
+ * @pte: The mapping itself, still under the page table lock.
+ * @page: Candidate page, already known to be mapped exclusively.
+ * @isolated: List collecting anonymous pages for the shrink pass.
+ *
+ * Return: number of pages added to @isolated.
+ */
+static unsigned int taglmk_handle_page(struct taglmk_reclaim_walk *ctl,
+				       struct vm_area_struct *vma,
+				       unsigned long addr, pte_t *pte,
+				       struct page *page,
+				       struct list_head *isolated)
+{
+	if (page_is_file_cache(page)) {
+		if (ctl->type == TAGLMK_RECLAIM_ANON)
+			return 0;
 
 		ptep_test_and_clear_young(vma, addr, pte);
 		deactivate_page(page);
+		ctl->stat.nr_scanned++;
+		ctl->stat.nr_deactivated++;
+		return 0;
 	}
-	pte_unmap_unlock(orig_pte, ptl);
-	cond_resched();
-	return 0;
+
+	if (ctl->type == TAGLMK_RECLAIM_FILE)
+		return 0;
+
+	/*
+	 * Leave the young bit alone here.  shrink_page_list() consults it and
+	 * will rotate a page that is genuinely still hot instead of paying to
+	 * compress it, which is exactly the behaviour we want.
+	 */
+	if (isolate_lru_page(page))
+		return 0;
+
+	ctl->stat.nr_scanned++;
+	list_add(&page->lru, isolated);
+	return 1;
 }
 
-
-static int reclaim_pte_range(pmd_t *pmd, unsigned long addr,
-				unsigned long end, struct mm_walk *walk)
+static int taglmk_pmd_entry(pmd_t *pmd, unsigned long addr, unsigned long end,
+			    struct mm_walk *walk)
 {
-	pte_t *orig_pte, *pte, ptent;
-	spinlock_t *ptl;
-	LIST_HEAD(page_list);
-	struct page *page;
-	int isolated = 0;
+	struct taglmk_reclaim_walk *ctl = walk->private;
 	struct vm_area_struct *vma = walk->vma;
 	struct mm_struct *mm = vma->vm_mm;
-	unsigned long next = pmd_addr_end(addr, end);
+	unsigned int nr_isolated = 0;
+	pte_t *orig_pte, *pte;
+	spinlock_t *ptl;
+	struct page *page;
+	LIST_HEAD(isolated);
 
-	ptl = pmd_trans_huge_lock(pmd, vma);
-	if (ptl) {
-		if (!pmd_present(*pmd))
-			goto huge_unlock;
+	if (fatal_signal_pending(current))
+		return -EINTR;
 
-		if (is_huge_zero_pmd(*pmd))
-			goto huge_unlock;
-
-		page = pmd_page(*pmd);
-		if (page_mapcount(page) > 1)
-			goto huge_unlock;
-
-		if (next - addr != HPAGE_PMD_SIZE) {
-			int err;
-
-			get_page(page);
-			spin_unlock(ptl);
-			lock_page(page);
-			err = split_huge_page(page);
-			unlock_page(page);
-			put_page(page);
-			if (!err)
-				goto regular_page;
-			return 0;
-		}
-
-		if (isolate_lru_page(page))
-			goto huge_unlock;
-
-		list_add(&page->lru, &page_list);
-huge_unlock:
-		spin_unlock(ptl);
-		reclaim_pages(&page_list);
-		return 0;
-	}
+	if (taglmk_handle_pmd(ctl, walk, pmd, addr, end, &isolated,
+			      &nr_isolated) == TAGLMK_PMD_HANDLED)
+		goto out;
 
 	if (pmd_trans_unstable(pmd))
-		return 0;
+		goto out;
 
-regular_page:
-	orig_pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
-	for (pte = orig_pte; addr < end; pte++, addr += PAGE_SIZE) {
-		ptent = *pte;
+	orig_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+	for (; addr < end; pte++, addr += PAGE_SIZE) {
+		pte_t ptent = *pte;
+
 		if (!pte_present(ptent))
 			continue;
 
+		/*
+		 * Asking for device public pages, as the THP aware per process
+		 * reclaim this is modelled on does, is only safe because of the
+		 * PageLRU() test below: such a page is never on an LRU, so it is
+		 * dropped before anything here tries to move it between lists.
+		 */
 		page = _vm_normal_page(vma, addr, ptent, true);
 		if (!page)
 			continue;
 
+		/*
+		 * A huge page that is mapped by ptes.  Split it so the rest of
+		 * the loop only ever sees single pages, then revisit this very
+		 * address.  Anything not exclusively ours is left alone, and so
+		 * is the remainder of the pmd, because the pages behind it
+		 * belong to the same huge page.
+		 */
 		if (PageTransCompound(page)) {
 			if (page_mapcount(page) != 1)
 				break;
+
 			get_page(page);
 			if (!trylock_page(page)) {
 				put_page(page);
@@ -2077,55 +2166,183 @@ regular_page:
 			if (split_huge_page(page)) {
 				unlock_page(page);
 				put_page(page);
-				pte_offset_map_lock(mm, pmd, addr, &ptl);
+				orig_pte = pte = pte_offset_map_lock(mm, pmd,
+								addr, &ptl);
 				break;
 			}
 			unlock_page(page);
 			put_page(page);
-			pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+
+			orig_pte = pte = pte_offset_map_lock(mm, pmd, addr,
+							     &ptl);
 			pte--;
 			addr -= PAGE_SIZE;
 			continue;
 		}
-
-		VM_BUG_ON_PAGE(PageTransCompound(page), page);
 
 		if (!PageLRU(page))
 			continue;
 
+		/* Shared with another process: not ours to reclaim. */
 		if (page_mapcount(page) > 1)
 			continue;
 
-		if (isolate_lru_page(page))
+		nr_isolated += taglmk_handle_page(ctl, vma, addr, pte, page,
+						  &isolated);
+		if (nr_isolated < SWAP_CLUSTER_MAX)
 			continue;
 
-		isolated++;
-		list_add(&page->lru, &page_list);
-		if (isolated >= SWAP_CLUSTER_MAX) {
-			pte_unmap_unlock(orig_pte, ptl);
-			reclaim_pages(&page_list);
-			isolated = 0;
-			pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
-			orig_pte = pte;
+		/*
+		 * shrink_page_list() sleeps, so the page table lock has to go
+		 * first.  The mmap lock is still held for reading, which keeps
+		 * this page table allocated across the gap, so the mapping can
+		 * simply be picked up again afterwards.
+		 */
+		pte_unmap_unlock(orig_pte, ptl);
+		ctl->stat.nr_reclaimed += reclaim_pages(&isolated);
+		nr_isolated = 0;
+		cond_resched();
+
+		if (taglmk_budget_met(ctl))
+			return 1;
+
+		orig_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+	}
+	pte_unmap_unlock(orig_pte, ptl);
+
+out:
+	if (nr_isolated)
+		ctl->stat.nr_reclaimed += reclaim_pages(&isolated);
+
+	cond_resched();
+
+	return taglmk_budget_met(ctl) ? 1 : 0;
+}
+
+static const struct mm_walk_ops taglmk_reclaim_ops = {
+	.pmd_entry = taglmk_pmd_entry,
+};
+
+/**
+ * taglmk_skip_vma - decide whether a mapping should be left out of the walk
+ * @ctl: Walk state.
+ * @vma: Mapping to judge.
+ *
+ * Return: %true when @vma must not be walked.
+ */
+static bool taglmk_skip_vma(const struct taglmk_reclaim_walk *ctl,
+			    struct vm_area_struct *vma)
+{
+	/* Hugetlb sits on no LRU, and locked pages have to stay resident. */
+	if (is_vm_hugetlb_page(vma) || (vma->vm_flags & VM_LOCKED))
+		return true;
+
+	/* No struct page behind these, so there is nothing to reclaim. */
+	if (vma->vm_flags & (VM_PFNMAP | VM_IO))
+		return true;
+
+	if (vma_is_anonymous(vma)) {
+		if (ctl->type == TAGLMK_RECLAIM_FILE)
+			return true;
+
+		/*
+		 * With nowhere to put them, anonymous pages can be scanned but
+		 * never reclaimed.  Do not pay for the walk.
+		 */
+		if (get_nr_swap_pages() <= 0 ||
+		    get_mm_counter(vma->vm_mm, MM_ANONPAGES) == 0)
+			return true;
+	} else if (ctl->type == TAGLMK_RECLAIM_ANON) {
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * taglmk_reclaim - run one reclaim pass over @mm
+ * @mm: Address space to reclaim from.  The caller holds a reference.
+ * @ctl: Walk state, pre-filled with the request and an empty tally.
+ *
+ * Return: 0 once the walk is over, %-EBUSY if the mmap lock was contended, or
+ * the error the walk stopped on.
+ */
+static int taglmk_reclaim(struct mm_struct *mm,
+			  struct taglmk_reclaim_walk *ctl)
+{
+	struct vm_area_struct *vma;
+	int ret = 0;
+
+	/*
+	 * Never wait here.  This runs from the TAGLMK worker, and the task
+	 * holding the mmap lock may itself be blocked waiting for the memory
+	 * that worker is about to free.  Backing off keeps the kill path, which
+	 * does not need this lock at all, free to make progress.
+	 */
+	if (!mmap_read_trylock(mm))
+		return -EBUSY;
+
+	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+		if (taglmk_skip_vma(ctl, vma))
+			continue;
+
+		ret = walk_page_vma(vma, &taglmk_reclaim_ops, ctl);
+		if (ret) {
+			/* A positive result only means the budget was met. */
+			if (ret > 0)
+				ret = 0;
+			break;
 		}
 	}
 
-	pte_unmap_unlock(orig_pte, ptl);
-	reclaim_pages(&page_list);
+	/* One invalidation covering every young bit the walk cleared. */
+	if (ctl->stat.nr_deactivated)
+		flush_tlb_mm(mm);
 
-	cond_resched();
-	return 0;
+	mmap_read_unlock(mm);
+
+	return ret;
 }
 
-static ssize_t reclaim_write(struct file *file, const char __user *buf,
-				size_t count, loff_t *ppos)
+int taglmk_reclaim_mm(struct task_struct *tsk, enum taglmk_reclaim_type type,
+		      unsigned long nr_to_reclaim,
+		      struct taglmk_reclaim_stat *stat)
 {
-	struct task_struct *task;
-	char buffer[PROC_NUMBUF];
+	struct taglmk_reclaim_walk ctl = {
+		.type		= type,
+		.nr_to_reclaim	= nr_to_reclaim,
+	};
 	struct mm_struct *mm;
-	struct vm_area_struct *vma;
-	enum reclaim_type type;
-	char *type_buf;
+	int ret = 0;
+
+	if (type != TAGLMK_RECLAIM_FILE && type != TAGLMK_RECLAIM_ANON &&
+	    type != TAGLMK_RECLAIM_ALL)
+		return -EINVAL;
+
+	/*
+	 * A task on its way out has nothing worth reclaiming, and its pages are
+	 * about to be freed outright.  That is not an error.
+	 */
+	mm = get_task_mm(tsk);
+	if (mm) {
+		ret = taglmk_reclaim(mm, &ctl);
+		mmput(mm);
+	}
+
+	if (stat)
+		*stat = ctl.stat;
+
+	return ret;
+}
+
+static ssize_t taglmk_reclaim_write(struct file *file, const char __user *buf,
+				    size_t count, loff_t *ppos)
+{
+	char buffer[PROC_NUMBUF];
+	enum taglmk_reclaim_type type;
+	struct task_struct *task;
+	const char *arg;
+	int ret;
 
 	if (!capable(CAP_SYS_NICE))
 		return -EPERM;
@@ -2133,75 +2350,35 @@ static ssize_t reclaim_write(struct file *file, const char __user *buf,
 	memset(buffer, 0, sizeof(buffer));
 	if (count > sizeof(buffer) - 1)
 		count = sizeof(buffer) - 1;
-
 	if (copy_from_user(buffer, buf, count))
 		return -EFAULT;
 
-	type_buf = strstrip(buffer);
-	if (!strcmp(type_buf, "file"))
-		type = RECLAIM_FILE;
-	else if (!strcmp(type_buf, "anon"))
-		type = RECLAIM_ANON;
-	else if (!strcmp(type_buf, "all"))
-		type = RECLAIM_ALL;
+	arg = strstrip(buffer);
+	if (!strcmp(arg, "file"))
+		type = TAGLMK_RECLAIM_FILE;
+	else if (!strcmp(arg, "anon"))
+		type = TAGLMK_RECLAIM_ANON;
+	else if (!strcmp(arg, "all"))
+		type = TAGLMK_RECLAIM_ALL;
 	else
 		return -EINVAL;
 
-	task = get_proc_task(file->f_path.dentry->d_inode);
+	task = get_proc_task(file_inode(file));
 	if (!task)
 		return -ESRCH;
 
-	mm = get_task_mm(task);
-	if (mm) {
-		down_read(&mm->mmap_sem);
-		for (vma = mm->mmap; vma; vma = vma->vm_next) {
-			if (is_vm_hugetlb_page(vma))
-				continue;
-
-			if (vma->vm_flags & VM_LOCKED)
-				continue;
-
-			if (type == RECLAIM_ANON && !vma_is_anonymous(vma))
-				continue;
-			if (type == RECLAIM_FILE && vma_is_anonymous(vma))
-				continue;
-
-			if (vma_is_anonymous(vma)) {
-				const struct mm_walk_ops reclaim_walk_ops = {
-					.pmd_entry = reclaim_pte_range,
-				};
-
-				if (get_nr_swap_pages() <= 0 ||
-					get_mm_counter(mm, MM_ANONPAGES) == 0) {
-					if (type == RECLAIM_ALL)
-						continue;
-					else
-						break;
-				}
-				walk_page_range(mm, vma->vm_start, vma->vm_end,
-						&reclaim_walk_ops, vma);
-			} else {
-				const struct mm_walk_ops reclaim_walk_ops = {
-					.pmd_entry = deactivate_pte_range,
-				};
-				walk_page_range(mm, vma->vm_start, vma->vm_end,
-						&reclaim_walk_ops, vma);
-			}
-		}
-		flush_tlb_mm(mm);
-		up_read(&mm->mmap_sem);
-		mmput(mm);
-	}
+	ret = taglmk_reclaim_mm(task, type, 0, NULL);
 	put_task_struct(task);
 
-	return count;
+	return ret ? ret : count;
 }
 
-const struct file_operations proc_reclaim_operations = {
-	.write		= reclaim_write,
+const struct file_operations proc_taglmk_reclaim_operations = {
+	.write		= taglmk_reclaim_write,
 	.llseek		= noop_llseek,
 };
-#endif
+
+#endif /* CONFIG_ANDROID_TAGLMK */
 
 #ifdef CONFIG_NUMA
 

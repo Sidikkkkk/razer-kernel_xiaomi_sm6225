@@ -19,6 +19,8 @@
 #include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 
 
 /* Mask/Bit helpers */
@@ -374,7 +376,7 @@
 #define SMB1351_IRQ_REG_COUNT			8
 #define SMB1351_CHG_PRE_MIN_MA			100
 #define SMB1351_CHG_FAST_MIN_MA			1000
-#define SMB1351_CHG_FAST_MAX_MA			3800
+#define SMB1351_CHG_FAST_MAX_MA			3600
 #define SMB1351_CHG_PRE_SHIFT			5 
 #define SMB1351_CHG_FAST_SHIFT			5 //4
 #define DEFAULT_BATT_CAPACITY			50
@@ -408,6 +410,7 @@ enum reason {
 	THERMAL = BIT(1),
 	CURRENT = BIT(2),
 	SOC	= BIT(3),
+	BYPASS	= BIT(4),
 };
 
 enum quick_charge_type {
@@ -540,6 +543,24 @@ struct smb1351_charger {
 	enum power_supply_type	charger_type;
 	bool			otg_enable;
 	int cc_orientation;
+
+	/*
+	 * Kernel-level charging controls exported through
+	 * /sys/kernel/smb1351_charger.  mod_lock serialises writers only;
+	 * see the comment above smb1351_mod_get_chip() for the locking rules.
+	 */
+	struct mutex		mod_lock;
+	struct kobject		*mod_kobj;
+	bool			bypass_charging;
+	int			fixed_current_limit;
+	bool			thermal_throttle_enabled;
+	int			throttle_temp_start;
+	int			throttle_temp_max;
+	int			throttle_min_current;
+	int			throttle_icl_cap;
+	int			throttle_last_temp;
+	int			throttle_fail_count;
+	struct delayed_work	thermal_throttle_work;
 };
 
 struct smb_irq_info {
@@ -642,7 +663,6 @@ static int smb1351_masked_write(struct smb1351_charger *chip, int reg,
 	return 0;
 }
 
-#if CONFIG_TOUCHSCREEN_COMMON
 typedef struct touchscreen_usb_piugin_data{
 		bool valid;
 		bool usb_plugged_in;
@@ -650,7 +670,6 @@ typedef struct touchscreen_usb_piugin_data{
 		} touchscreen_usb_piugin_data_t;
 touchscreen_usb_piugin_data_t g_touchscreen_usb_pulgin = {0};
 EXPORT_SYMBOL(g_touchscreen_usb_pulgin);
-#endif
 
 static int smb1351_enable_volatile_writes(struct smb1351_charger *chip)
 {
@@ -1455,6 +1474,970 @@ static int smb1351_get_prop_batt_health(struct smb1351_charger *chip)
 	return ret.intval;
 }
 
+/*
+ * ---------------------------------------------------------------------------
+ * Kernel-level charging controls -- /sys/kernel/smb1351_charger
+ *
+ * This is a critical driver: a careless register write can stop charging
+ * outright or drive the pack outside its safe envelope.  Every knob exported
+ * below therefore goes through the same three guards, and none of them ever
+ * writes a raw value straight to the charger:
+ *
+ *   1. smb1351_mod_get_chip() decides whether it is legal to touch the
+ *      charger at all right now.
+ *   2. Per-feature validation rejects out-of-range input with -EINVAL and
+ *      leaves the hardware untouched.  Nonsense input is never silently
+ *      coerced into "some" register value.
+ *   3. A single apply path per feature -- the reason bitmask for enable/
+ *      disable, one ICL programming helper for currents -- so two features
+ *      can never race each other into a half-applied state.
+ *
+ * Locking: mod_lock serialises *writers* (sysfs stores, and the charger
+ * insert/remove hooks).  It is always the innermost lock: the paths that take
+ * it never acquire chip->irq_complete, while the threaded IRQ handler takes
+ * irq_complete first and mod_lock second, so the order can never invert.
+ * Helpers that run on the register-programming path itself must stay lock
+ * free, because they are reached with mod_lock already held.
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * Returns the main charger only when it is safe to program it.  Refuses:
+ * the parallel slave (no APSD/ICL state of its own), a chip that has not
+ * finished resuming (i2c transfers would fail), and autonomous mode, where
+ * the charger runs itself and the driver must not fight the hardware.
+ */
+static struct smb1351_charger *smb1351_mod_get_chip(void)
+{
+	struct smb1351_charger *chip = READ_ONCE(chip_host);
+
+	if (!chip || !chip->client)
+		return NULL;
+	if (chip->parallel_charger)
+		return NULL;
+	if (chip->chg_autonomous_mode)
+		return NULL;
+	if (!chip->resume_completed)
+		return NULL;
+
+	return chip;
+}
+
+static int smb1351_set_usb_chg_current(struct smb1351_charger *chip,
+							int current_ma);
+
+/*
+ * Bounds for the fixed current limiter.  The floor is USB2_MIN_CURRENT_MA:
+ * anything lower is either meaningless to the input stage or lands in the
+ * suspend range, and suspending the input is what POWER_SUPPLY_PROP_
+ * INPUT_SUSPEND is for -- not a side effect a current limit should have.
+ * The ceiling is the largest entry in usb_chg_current[]; the hardware cannot
+ * express more, so accepting more would be a lie.
+ */
+#define SMB1351_MOD_ICL_MIN_MA			USB2_MIN_CURRENT_MA
+#define SMB1351_MOD_ICL_MAX_MA			3000
+
+/*
+ * Ceiling applied to every input-current request before it reaches the
+ * charger.  This runs on the register-programming path -- reached from the
+ * threaded IRQ handler, and from writers that already hold mod_lock -- so it
+ * must stay lock free.  The config value is a plain int read with READ_ONCE();
+ * a racing update is re-applied by that writer immediately afterwards, so the
+ * worst case is a decision that is stale by microseconds.
+ */
+static int smb1351_mod_clamp_icl(struct smb1351_charger *chip, int current_ma)
+{
+	int limit = READ_ONCE(chip->fixed_current_limit);
+	int cap = READ_ONCE(chip->throttle_icl_cap);
+
+	/*
+	 * Pass deliberate suspend requests straight through, so a configured
+	 * limit can never keep the input alive when something asked for it to
+	 * be shut off.
+	 */
+	if (current_ma <= SUSPEND_CURRENT_MA)
+		return current_ma;
+
+	if (limit > 0 && current_ma > limit) {
+		pr_debug("ICL request %dmA capped to fixed limit %dmA\n",
+				current_ma, limit);
+		current_ma = limit;
+	}
+
+	/*
+	 * Thermal cap second: it is derived from the fixed limit, so it is
+	 * already the tighter of the two whenever the throttle is active.
+	 */
+	if (cap > 0 && current_ma > cap) {
+		pr_debug("ICL request %dmA capped to thermal cap %dmA\n",
+				current_ma, cap);
+		current_ma = cap;
+	}
+
+	return current_ma;
+}
+
+/*
+ * Re-program the input current limit from the negotiated base value.
+ * chip->usb_psy_ma always holds what APSD or userspace asked for, never the
+ * capped result, so a limit can be raised again later without re-running
+ * APSD.  Caller must hold mod_lock.
+ */
+static int smb1351_mod_reapply_icl(struct smb1351_charger *chip)
+{
+	int rc;
+
+	if (!chip->chg_present) {
+		pr_debug("no charger present, limit applies on insertion\n");
+		return 0;
+	}
+
+	/*
+	 * Defensive: never feed a base of 0 into the setter, which would read
+	 * as a suspend request and cut the input entirely.
+	 */
+	if (chip->usb_psy_ma <= SUSPEND_CURRENT_MA) {
+		pr_debug("no negotiated input current yet (%dmA), skipping\n",
+				chip->usb_psy_ma);
+		return 0;
+	}
+
+	rc = smb1351_enable_volatile_writes(chip);
+	if (rc) {
+		pr_err("Couldn't enable volatile writes rc=%d\n", rc);
+		return rc;
+	}
+
+	return smb1351_set_usb_chg_current(chip, chip->usb_psy_ma);
+}
+
+/*
+ * Read back what the input stage is actually limited to, so a configured
+ * limit can be verified against the hardware instead of trusted.  The charger
+ * only implements the discrete steps in usb_chg_current[] plus the fixed
+ * USB2/USB3 modes, so the applied value can legitimately be lower than the
+ * requested one -- it is always rounded down, never up.
+ */
+static int smb1351_mod_get_applied_icl(struct smb1351_charger *chip)
+{
+	int rc;
+	u8 cmd = 0, cfg = 0;
+
+	rc = smb1351_read_reg(chip, CMD_INPUT_LIMIT_REG, &cmd);
+	if (rc)
+		return rc;
+
+	if (cmd & CMD_SUSPEND_MODE_BIT)
+		return 0;
+
+	if ((cmd & CMD_USB_1_5_AC_CTRL_MASK) == CMD_USB_AC_MODE) {
+		rc = smb1351_read_reg(chip, CHG_CURRENT_CTRL_REG, &cfg);
+		if (rc)
+			return rc;
+
+		cfg &= AC_INPUT_CURRENT_LIMIT_MASK;
+		if (cfg >= ARRAY_SIZE(usb_chg_current))
+			return -ERANGE;
+
+		return usb_chg_current[cfg];
+	}
+
+	if (cmd & CMD_USB_2_3_SEL_BIT)
+		return (cmd & CMD_USB_500_MODE) ? USB3_MAX_CURRENT_MA
+						: USB3_MIN_CURRENT_MA;
+
+	return (cmd & CMD_USB_500_MODE) ? USB2_MAX_CURRENT_MA
+					: USB2_MIN_CURRENT_MA;
+}
+
+/*
+ * Temperature-based charging throttle.
+ *
+ * Battery temperature is reported in decidegrees C, so 400 is 40.0 degC.
+ * Defaults derate from 40.0 degC and reach the floor at 55.0 degC, which sits
+ * below the charger's own soft/hard JEITA limits: this is a comfort/longevity
+ * throttle layered on top of the hardware protection, never a replacement for
+ * it.  THERM_MONITOR and the hot/hard limit IRQs stay exactly as configured.
+ */
+#define SMB1351_THROTTLE_POLL_MS		10000
+#define SMB1351_THROTTLE_TEMP_START_DEF		400
+#define SMB1351_THROTTLE_TEMP_MAX_DEF		550
+#define SMB1351_THROTTLE_MIN_CURRENT_DEF	500
+
+/* Bounds a threshold may be configured to, in decidegrees C. */
+#define SMB1351_THROTTLE_TEMP_FLOOR		200
+#define SMB1351_THROTTLE_TEMP_CEIL		700
+
+/*
+ * Minimum start..max separation.  A shorter span makes the ramp so steep that
+ * a degree of sensor noise swings the current by hundreds of mA, and a zero
+ * span would divide by zero outright.
+ */
+#define SMB1351_THROTTLE_SPAN_MIN		50
+
+/* Only relax the cap once the pack has actually cooled by this much. */
+#define SMB1351_THROTTLE_HYST			20
+
+/*
+ * A reading outside this window means the thermistor or the BMS is lying;
+ * acting on it would be exactly the "random value" this must never program.
+ */
+#define SMB1351_THROTTLE_TEMP_SANE_LO		(-400)
+#define SMB1351_THROTTLE_TEMP_SANE_HI		1000
+
+/* Consecutive bad readings tolerated before the throttle gives up. */
+#define SMB1351_THROTTLE_MAX_FAILS		3
+
+/*
+ * The ceiling the ramp derates *from*: the negotiated input current, further
+ * bounded by the fixed limiter when one is set.  Deriving the base from the
+ * requested values rather than from the currently applied one is what keeps
+ * the ramp from feeding back on itself and walking the current to the floor.
+ *
+ * Caller must hold mod_lock.
+ */
+static int smb1351_mod_thermal_base(struct smb1351_charger *chip)
+{
+	int base = chip->usb_psy_ma;
+	int limit = chip->fixed_current_limit;
+
+	if (limit > 0 && (base <= 0 || limit < base))
+		base = limit;
+
+	return base;
+}
+
+/*
+ * Linear derate between the two thresholds:
+ *
+ *   temp <= start       -> base   (no throttling)
+ *   start < temp < max  -> straight line from base down to floor
+ *   temp >= max         -> floor
+ *
+ * The result is clamped into [floor, base] afterwards, so no combination of
+ * configuration and rounding can hand back a value outside the range the
+ * store handlers validated.
+ *
+ * Caller must hold mod_lock.
+ */
+static int smb1351_mod_calc_thermal_cap(struct smb1351_charger *chip,
+					int temp, int base)
+{
+	int start = chip->throttle_temp_start;
+	int max = chip->throttle_temp_max;
+	int floor = chip->throttle_min_current;
+	int span, cap;
+
+	if (base <= 0)
+		return 0;
+
+	/*
+	 * Validated on store and re-checked here, because a degenerate span
+	 * reaching the division below would be a divide-by-zero in softirq
+	 * context.  Fail open: run unthrottled rather than guess.
+	 */
+	span = max - start;
+	if (span < SMB1351_THROTTLE_SPAN_MIN) {
+		pr_err("throttle: bad span (start=%d max=%d), not throttling\n",
+				start, max);
+		return base;
+	}
+
+	/* A floor above the base would *raise* the current; never allow that. */
+	if (floor > base)
+		floor = base;
+
+	if (temp <= start)
+		return base;
+	if (temp >= max)
+		return floor;
+
+	cap = base - DIV_ROUND_CLOSEST((base - floor) * (temp - start), span);
+
+	if (cap < floor)
+		cap = floor;
+	if (cap > base)
+		cap = base;
+
+	return cap;
+}
+
+/*
+ * Drop the thermal cap and re-program the input from the uncapped base.
+ * Caller must hold mod_lock.
+ */
+static void smb1351_mod_thermal_clear(struct smb1351_charger *chip)
+{
+	if (!chip->throttle_icl_cap)
+		return;
+
+	chip->throttle_icl_cap = 0;
+	chip->throttle_last_temp = 0;
+
+	if (smb1351_mod_reapply_icl(chip))
+		pr_err("throttle: couldn't restore input current\n");
+}
+
+static void smb1351_thermal_throttle_work(struct work_struct *work)
+{
+	struct smb1351_charger *chip = container_of(work,
+			struct smb1351_charger, thermal_throttle_work.work);
+	int temp, base, cap, rc;
+	bool bad_reading;
+
+	/* Toggled off while this run was queued. */
+	if (!READ_ONCE(chip->thermal_throttle_enabled))
+		return;
+
+	/* i2c is unusable until the chip has resumed; try again later. */
+	if (!chip->resume_completed)
+		goto reschedule;
+
+	/*
+	 * No input to throttle.  Stop polling entirely instead of burning a
+	 * wakeup every 10s on battery; the insertion hook restarts us.
+	 */
+	if (!chip->chg_present)
+		return;
+
+	/*
+	 * A missing BMS makes smb1351_get_prop_batt_temp() hand back the
+	 * DEFAULT_BATT_TEMP placeholder, which would read as a comfortable
+	 * 25.0 degC and silently disable throttling.  Treat it as a failed
+	 * reading, not as data.
+	 */
+	smb1351_check_bms_psy(chip);
+	bad_reading = !chip->bms_psy;
+
+	temp = smb1351_get_prop_batt_temp(chip);
+	if (!bad_reading && (temp < SMB1351_THROTTLE_TEMP_SANE_LO ||
+				temp > SMB1351_THROTTLE_TEMP_SANE_HI)) {
+		pr_err("throttle: implausible temperature %d, ignoring\n", temp);
+		bad_reading = true;
+	}
+
+	mutex_lock(&chip->mod_lock);
+
+	if (bad_reading) {
+		/*
+		 * Never derate on a bad reading.  Give the sensor a few polls,
+		 * then disable the throttle and hand the pack back to the
+		 * charger's own thermal protection rather than sit on a cap
+		 * derived from nothing -- or worse, keep guessing.
+		 */
+		if (++chip->throttle_fail_count >= SMB1351_THROTTLE_MAX_FAILS) {
+			pr_err("throttle: %d bad readings, disabling throttle\n",
+					chip->throttle_fail_count);
+			WRITE_ONCE(chip->thermal_throttle_enabled, false);
+			chip->throttle_fail_count = 0;
+			smb1351_mod_thermal_clear(chip);
+			mutex_unlock(&chip->mod_lock);
+			return;
+		}
+		mutex_unlock(&chip->mod_lock);
+		goto reschedule;
+	}
+
+	chip->throttle_fail_count = 0;
+
+	base = smb1351_mod_thermal_base(chip);
+	cap = smb1351_mod_calc_thermal_cap(chip, temp, base);
+
+	if (cap <= 0 || cap == chip->throttle_icl_cap)
+		goto out;
+
+	/*
+	 * Relaxing the cap needs the pack to have measurably cooled, so a
+	 * temperature hovering on a threshold does not re-program the charger
+	 * on every single poll.  Tightening is applied immediately.
+	 */
+	if (cap > chip->throttle_icl_cap && chip->throttle_icl_cap > 0 &&
+			temp > chip->throttle_last_temp - SMB1351_THROTTLE_HYST)
+		goto out;
+
+	pr_info("throttle: temp=%d.%d degC base=%dmA cap=%dmA\n",
+			temp / 10, abs(temp % 10), base, cap);
+
+	chip->throttle_icl_cap = cap;
+	chip->throttle_last_temp = temp;
+
+	rc = smb1351_mod_reapply_icl(chip);
+	if (rc)
+		pr_err("throttle: couldn't apply cap %dmA rc=%d\n", cap, rc);
+
+out:
+	mutex_unlock(&chip->mod_lock);
+
+reschedule:
+	if (READ_ONCE(chip->thermal_throttle_enabled))
+		schedule_delayed_work(&chip->thermal_throttle_work,
+				msecs_to_jiffies(SMB1351_THROTTLE_POLL_MS));
+}
+
+/*
+ * Charger plugged in.  Restart the poll loop that the removal path stopped.
+ * Runs from the APSD handler with irq_complete held; mod_lock is the inner
+ * lock, so taking it here keeps the established order.
+ */
+static void smb1351_mod_charger_inserted(struct smb1351_charger *chip)
+{
+	if (!READ_ONCE(chip->thermal_throttle_enabled))
+		return;
+
+	/* Evaluate against the freshly negotiated current straight away. */
+	mod_delayed_work(system_wq, &chip->thermal_throttle_work, 0);
+}
+
+/*
+ * "Bypass charging": run the system from USBIN while the battery charge FET
+ * stays off, so the pack is neither charged nor discharged.
+ *
+ * SMB1351 has no dedicated power-path/bypass register, but disabling battery
+ * charging while USBIN is *not* suspended produces exactly that behaviour --
+ * SYS keeps being fed from the input and the battery sits idle.  It is
+ * expressed through the driver's existing reason bitmask under a private
+ * BYPASS reason, so it composes with, instead of stomping on, the USER / SOC
+ * requests made by the rest of the driver and by userspace.
+ *
+ * Caller must hold mod_lock.
+ */
+static int smb1351_mod_set_bypass(struct smb1351_charger *chip, bool enable)
+{
+	int rc;
+
+	if (enable) {
+		/*
+		 * With no input, or with the input suspended, there is nothing
+		 * to bypass *to* -- the system would simply run down the
+		 * battery with charging disabled.  Refuse loudly rather than
+		 * leave the pack draining behind a node that reads back "1".
+		 */
+		if (!chip->chg_present) {
+			pr_err("bypass: refused, no charger present\n");
+			return -ENODEV;
+		}
+		if (chip->usb_suspended_status) {
+			pr_err("bypass: refused, USB input suspended (0x%x)\n",
+					chip->usb_suspended_status);
+			return -EBUSY;
+		}
+	}
+
+	if (chip->bypass_charging == enable)
+		return 0;
+
+	rc = smb1351_battchg_disable(chip, BYPASS, enable);
+	if (rc) {
+		pr_err("bypass: couldn't %s battery charging rc=%d\n",
+				enable ? "disable" : "enable", rc);
+		return rc;
+	}
+
+	chip->bypass_charging = enable;
+	pr_info("bypass charging %s\n", enable ? "enabled" : "disabled");
+
+	if (chip->batt_psy)
+		power_supply_changed(chip->batt_psy);
+
+	return 0;
+}
+
+/*
+ * Charger unplugged.  Drop bypass so the pack is not left with charging
+ * disabled for the next insertion -- a latched BYPASS reason would otherwise
+ * look exactly like broken charging.
+ *
+ * Runs from the APSD handler, i.e. threaded IRQ / workqueue context with
+ * irq_complete held, so sleeping on mod_lock here is both legal and the
+ * correct order.
+ */
+static void smb1351_mod_charger_removed(struct smb1351_charger *chip)
+{
+	mutex_lock(&chip->mod_lock);
+
+	if (chip->bypass_charging) {
+		pr_info("charger removed, clearing bypass charging\n");
+		if (smb1351_battchg_disable(chip, BYPASS, false))
+			pr_err("bypass: couldn't re-enable charging on removal\n");
+		chip->bypass_charging = false;
+	}
+
+	/*
+	 * Drop the thermal cap so the next insertion starts from the newly
+	 * negotiated current rather than from a stale derate, and reset the
+	 * failure counter so a cable swap gets a fresh set of retries.
+	 * The cap is cleared directly: with no charger present there is
+	 * nothing to re-program.
+	 */
+	chip->throttle_icl_cap = 0;
+	chip->throttle_last_temp = 0;
+	chip->throttle_fail_count = 0;
+
+	mutex_unlock(&chip->mod_lock);
+
+	/*
+	 * Stop the poll loop.  Asynchronous cancel on purpose: the worker
+	 * takes mod_lock, so waiting for it while holding that lock would
+	 * deadlock.  The worker also re-checks chg_present, so a run already
+	 * in flight is harmless.
+	 */
+	cancel_delayed_work(&chip->thermal_throttle_work);
+}
+
+static ssize_t bypass_charging_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+
+	if (!chip)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", chip->bypass_charging ? 1 : 0);
+}
+
+static ssize_t bypass_charging_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	bool enable;
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+
+	rc = kstrtobool(buf, &enable);
+	if (rc)
+		return rc;
+
+	mutex_lock(&chip->mod_lock);
+	rc = smb1351_mod_set_bypass(chip, enable);
+	mutex_unlock(&chip->mod_lock);
+
+	return rc ? rc : count;
+}
+
+static struct kobj_attribute bypass_charging_attr =
+	__ATTR(bypass_charging, 0644, bypass_charging_show,
+			bypass_charging_store);
+
+static ssize_t fixed_current_limit_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+
+	if (!chip)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", chip->fixed_current_limit);
+}
+
+static ssize_t fixed_current_limit_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	int limit, rc;
+
+	if (!chip)
+		return -ENODEV;
+
+	rc = kstrtoint(buf, 0, &limit);
+	if (rc)
+		return rc;
+
+	/*
+	 * Reject out-of-range input instead of clamping it.  A caller asking
+	 * for 9000 or -1 has a broken assumption, and quietly substituting a
+	 * different number would hide that while still changing how the pack
+	 * is charged.  0 disables the limiter.
+	 */
+	if (limit != 0 && (limit < SMB1351_MOD_ICL_MIN_MA ||
+				limit > SMB1351_MOD_ICL_MAX_MA)) {
+		pr_err("fixed_current_limit: %dmA out of range (0, or %d-%d)\n",
+				limit, SMB1351_MOD_ICL_MIN_MA,
+				SMB1351_MOD_ICL_MAX_MA);
+		return -EINVAL;
+	}
+
+	mutex_lock(&chip->mod_lock);
+	chip->fixed_current_limit = limit;
+	/*
+	 * On a failed apply the setting is deliberately kept: it still bounds
+	 * every later programming attempt.  The error only reports that the
+	 * immediate re-program did not reach the charger.
+	 */
+	rc = smb1351_mod_reapply_icl(chip);
+	mutex_unlock(&chip->mod_lock);
+
+	if (rc) {
+		pr_err("fixed_current_limit: stored %dmA but apply failed rc=%d\n",
+				limit, rc);
+		return rc;
+	}
+
+	pr_info("fixed input current limit %s (%dmA)\n",
+			limit ? "set" : "disabled", limit);
+
+	return count;
+}
+
+static struct kobj_attribute fixed_current_limit_attr =
+	__ATTR(fixed_current_limit, 0644, fixed_current_limit_show,
+			fixed_current_limit_store);
+
+static ssize_t applied_current_limit_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	int applied;
+
+	if (!chip)
+		return -ENODEV;
+
+	applied = smb1351_mod_get_applied_icl(chip);
+	if (applied < 0)
+		return applied;
+
+	return sysfs_emit(buf, "%d\n", applied);
+}
+
+static struct kobj_attribute applied_current_limit_attr =
+	__ATTR(applied_current_limit, 0444, applied_current_limit_show, NULL);
+
+/*
+ * Validate a whole candidate configuration rather than one field in
+ * isolation, so the thresholds can never be left in a combination the ramp
+ * would have to guess its way out of.  Callers build the candidate from the
+ * live values plus the one field being changed.
+ */
+static int smb1351_mod_validate_throttle_cfg(int start, int max, int floor)
+{
+	if (start < SMB1351_THROTTLE_TEMP_FLOOR ||
+			start > SMB1351_THROTTLE_TEMP_CEIL)
+		return -EINVAL;
+
+	if (max < SMB1351_THROTTLE_TEMP_FLOOR ||
+			max > SMB1351_THROTTLE_TEMP_CEIL)
+		return -EINVAL;
+
+	if (max - start < SMB1351_THROTTLE_SPAN_MIN)
+		return -EINVAL;
+
+	if (floor < SMB1351_MOD_ICL_MIN_MA || floor > SMB1351_MOD_ICL_MAX_MA)
+		return -EINVAL;
+
+	return 0;
+}
+
+static ssize_t thermal_throttle_enabled_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+
+	if (!chip)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", chip->thermal_throttle_enabled ? 1 : 0);
+}
+
+static ssize_t thermal_throttle_enabled_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	bool enable;
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+
+	rc = kstrtobool(buf, &enable);
+	if (rc)
+		return rc;
+
+	mutex_lock(&chip->mod_lock);
+
+	if (chip->thermal_throttle_enabled == enable) {
+		mutex_unlock(&chip->mod_lock);
+		return count;
+	}
+
+	if (enable) {
+		/*
+		 * Re-check the thresholds at arming time, so the throttle can
+		 * never start running against a configuration that would make
+		 * the ramp degenerate.
+		 */
+		rc = smb1351_mod_validate_throttle_cfg(chip->throttle_temp_start,
+				chip->throttle_temp_max,
+				chip->throttle_min_current);
+		if (rc) {
+			mutex_unlock(&chip->mod_lock);
+			pr_err("throttle: refusing to enable, bad config (start=%d max=%d floor=%d)\n",
+					chip->throttle_temp_start,
+					chip->throttle_temp_max,
+					chip->throttle_min_current);
+			return rc;
+		}
+
+		chip->throttle_fail_count = 0;
+		WRITE_ONCE(chip->thermal_throttle_enabled, true);
+	} else {
+		WRITE_ONCE(chip->thermal_throttle_enabled, false);
+		/* Give the input current back before letting go of the lock. */
+		smb1351_mod_thermal_clear(chip);
+	}
+
+	mutex_unlock(&chip->mod_lock);
+
+	/*
+	 * Queue outside the lock: the worker takes mod_lock, so cancelling
+	 * synchronously from under it would deadlock.
+	 */
+	if (enable)
+		mod_delayed_work(system_wq, &chip->thermal_throttle_work, 0);
+	else
+		cancel_delayed_work(&chip->thermal_throttle_work);
+
+	pr_info("thermal charging throttle %s\n",
+			enable ? "enabled" : "disabled");
+
+	return count;
+}
+
+static struct kobj_attribute thermal_throttle_enabled_attr =
+	__ATTR(thermal_throttle_enabled, 0644, thermal_throttle_enabled_show,
+			thermal_throttle_enabled_store);
+
+static ssize_t thermal_throttle_temp_start_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+
+	if (!chip)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", chip->throttle_temp_start);
+}
+
+static ssize_t thermal_throttle_temp_start_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	int val, rc;
+
+	if (!chip)
+		return -ENODEV;
+
+	rc = kstrtoint(buf, 0, &val);
+	if (rc)
+		return rc;
+
+	mutex_lock(&chip->mod_lock);
+	rc = smb1351_mod_validate_throttle_cfg(val, chip->throttle_temp_max,
+			chip->throttle_min_current);
+	if (rc) {
+		mutex_unlock(&chip->mod_lock);
+		pr_err("throttle: start=%d rejected (allowed %d-%d, and at least %d below max=%d)\n",
+				val, SMB1351_THROTTLE_TEMP_FLOOR,
+				SMB1351_THROTTLE_TEMP_CEIL,
+				SMB1351_THROTTLE_SPAN_MIN,
+				chip->throttle_temp_max);
+		return rc;
+	}
+	chip->throttle_temp_start = val;
+	mutex_unlock(&chip->mod_lock);
+
+	if (READ_ONCE(chip->thermal_throttle_enabled))
+		mod_delayed_work(system_wq, &chip->thermal_throttle_work, 0);
+
+	return count;
+}
+
+static struct kobj_attribute thermal_throttle_temp_start_attr =
+	__ATTR(thermal_throttle_temp_start, 0644,
+			thermal_throttle_temp_start_show,
+			thermal_throttle_temp_start_store);
+
+static ssize_t thermal_throttle_temp_max_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+
+	if (!chip)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", chip->throttle_temp_max);
+}
+
+static ssize_t thermal_throttle_temp_max_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	int val, rc;
+
+	if (!chip)
+		return -ENODEV;
+
+	rc = kstrtoint(buf, 0, &val);
+	if (rc)
+		return rc;
+
+	mutex_lock(&chip->mod_lock);
+	rc = smb1351_mod_validate_throttle_cfg(chip->throttle_temp_start, val,
+			chip->throttle_min_current);
+	if (rc) {
+		mutex_unlock(&chip->mod_lock);
+		pr_err("throttle: max=%d rejected (allowed %d-%d, and at least %d above start=%d)\n",
+				val, SMB1351_THROTTLE_TEMP_FLOOR,
+				SMB1351_THROTTLE_TEMP_CEIL,
+				SMB1351_THROTTLE_SPAN_MIN,
+				chip->throttle_temp_start);
+		return rc;
+	}
+	chip->throttle_temp_max = val;
+	mutex_unlock(&chip->mod_lock);
+
+	if (READ_ONCE(chip->thermal_throttle_enabled))
+		mod_delayed_work(system_wq, &chip->thermal_throttle_work, 0);
+
+	return count;
+}
+
+static struct kobj_attribute thermal_throttle_temp_max_attr =
+	__ATTR(thermal_throttle_temp_max, 0644,
+			thermal_throttle_temp_max_show,
+			thermal_throttle_temp_max_store);
+
+static ssize_t thermal_throttle_min_current_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+
+	if (!chip)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", chip->throttle_min_current);
+}
+
+static ssize_t thermal_throttle_min_current_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	int val, rc;
+
+	if (!chip)
+		return -ENODEV;
+
+	rc = kstrtoint(buf, 0, &val);
+	if (rc)
+		return rc;
+
+	mutex_lock(&chip->mod_lock);
+	rc = smb1351_mod_validate_throttle_cfg(chip->throttle_temp_start,
+			chip->throttle_temp_max, val);
+	if (rc) {
+		mutex_unlock(&chip->mod_lock);
+		pr_err("throttle: floor=%dmA rejected (allowed %d-%d)\n",
+				val, SMB1351_MOD_ICL_MIN_MA,
+				SMB1351_MOD_ICL_MAX_MA);
+		return rc;
+	}
+	chip->throttle_min_current = val;
+	mutex_unlock(&chip->mod_lock);
+
+	if (READ_ONCE(chip->thermal_throttle_enabled))
+		mod_delayed_work(system_wq, &chip->thermal_throttle_work, 0);
+
+	return count;
+}
+
+static struct kobj_attribute thermal_throttle_min_current_attr =
+	__ATTR(thermal_throttle_min_current, 0644,
+			thermal_throttle_min_current_show,
+			thermal_throttle_min_current_store);
+
+/*
+ * Everything the ramp is currently deciding from, so a derate can be
+ * explained without instrumenting the driver.  cap=0 means no derate active.
+ */
+static ssize_t thermal_throttle_state_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct smb1351_charger *chip = smb1351_mod_get_chip();
+	int base, cap, last_temp, fails;
+	bool enabled;
+
+	if (!chip)
+		return -ENODEV;
+
+	mutex_lock(&chip->mod_lock);
+	enabled = chip->thermal_throttle_enabled;
+	base = smb1351_mod_thermal_base(chip);
+	cap = chip->throttle_icl_cap;
+	last_temp = chip->throttle_last_temp;
+	fails = chip->throttle_fail_count;
+	mutex_unlock(&chip->mod_lock);
+
+	return sysfs_emit(buf,
+			"enabled=%d temp=%d base=%d cap=%d bad_readings=%d\n",
+			enabled ? 1 : 0, last_temp, base, cap, fails);
+}
+
+static struct kobj_attribute thermal_throttle_state_attr =
+	__ATTR(thermal_throttle_state, 0444, thermal_throttle_state_show, NULL);
+
+static struct attribute *smb1351_mod_attrs[] = {
+	&bypass_charging_attr.attr,
+	&fixed_current_limit_attr.attr,
+	&applied_current_limit_attr.attr,
+	&thermal_throttle_enabled_attr.attr,
+	&thermal_throttle_temp_start_attr.attr,
+	&thermal_throttle_temp_max_attr.attr,
+	&thermal_throttle_min_current_attr.attr,
+	&thermal_throttle_state_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group smb1351_mod_attr_group = {
+	.attrs = smb1351_mod_attrs,
+};
+
+static int smb1351_mod_sysfs_init(struct smb1351_charger *chip)
+{
+	int rc;
+
+	chip->mod_kobj = kobject_create_and_add("smb1351_charger", kernel_kobj);
+	if (!chip->mod_kobj) {
+		pr_err("Couldn't create smb1351_charger kobject\n");
+		return -ENOMEM;
+	}
+
+	rc = sysfs_create_group(chip->mod_kobj, &smb1351_mod_attr_group);
+	if (rc) {
+		pr_err("Couldn't create smb1351_charger attributes rc=%d\n", rc);
+		kobject_put(chip->mod_kobj);
+		chip->mod_kobj = NULL;
+		return rc;
+	}
+
+	return 0;
+}
+
+static void smb1351_mod_sysfs_exit(struct smb1351_charger *chip)
+{
+	if (!chip->mod_kobj)
+		return;
+
+	sysfs_remove_group(chip->mod_kobj, &smb1351_mod_attr_group);
+	kobject_put(chip->mod_kobj);
+	chip->mod_kobj = NULL;
+}
+
 static int smb1351_set_usb_chg_current(struct smb1351_charger *chip,
 							int current_ma)
 {
@@ -1467,6 +2450,13 @@ static int smb1351_set_usb_chg_current(struct smb1351_charger *chip,
 		pr_err("Charger in autonomous mode\n");
 		return 0;
 	}
+
+	/*
+	 * Apply the kernel-level ceiling before anything is programmed, so
+	 * every path that reaches this function -- APSD, HVDCP detection,
+	 * userspace CURRENT_MAX -- is bounded by it.
+	 */
+	current_ma = smb1351_mod_clamp_icl(chip, current_ma);
 
 	/* set suspend bit when urrent_ma <= 2 */
 	if (current_ma <= SUSPEND_CURRENT_MA) {
@@ -1580,12 +2570,10 @@ static int smb1351_usb_get_property(struct power_supply *psy,
 		else
 			val->intval = 0;
 		pr_err("%s:usb_online=%d\n",__func__,val->intval);
-		#if CONFIG_TOUCHSCREEN_COMMON
 			g_touchscreen_usb_pulgin.usb_plugged_in = val->intval;
 			if(g_touchscreen_usb_pulgin.valid){
 				g_touchscreen_usb_pulgin.event_callback();
 			}
-		#endif
 		break;
 	case POWER_SUPPLY_PROP_TYPE:
 		val->intval = chip->charger_type;
@@ -2306,10 +3294,14 @@ static int smb1351_apsd_complete_handler(struct smb1351_charger *chip,
 		if (rc < 0)
 			pr_err("Failed to set USB current rc=%d\n", rc);
 
+		/* Re-arm the thermal poll against the negotiated current. */
+		smb1351_mod_charger_inserted(chip);
+
 	} else if (!chip->apsd_rerun) {
 		/* Handle Charger removal */
 		chip->chg_present = 0;
 		chip->charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
+		smb1351_mod_charger_removed(chip);
 		val.intval = false;
 		extcon_set_property(chip->extcon, EXTCON_USB,
 						EXTCON_PROP_USB_SS, val);
@@ -3146,6 +4138,16 @@ static int smb1351_main_charger_probe(struct i2c_client *client,
 	chip->dev = &client->dev;
 	chip->fake_battery_soc = -EINVAL;
 
+	/*
+	 * Throttle defaults: derate from 40.0 degC, floor at 55.0 degC.  Both
+	 * sit below the charger's own soft/hard JEITA trip points, so this
+	 * layers on top of the hardware protection instead of replacing it.
+	 * Disabled until userspace asks for it.
+	 */
+	chip->throttle_temp_start = SMB1351_THROTTLE_TEMP_START_DEF;
+	chip->throttle_temp_max = SMB1351_THROTTLE_TEMP_MAX_DEF;
+	chip->throttle_min_current = SMB1351_THROTTLE_MIN_CURRENT_DEF;
+
 	chip->extcon = devm_extcon_dev_allocate(chip->dev,
 					smb1351_extcon_cable);
 	if (IS_ERR(chip->extcon)) {
@@ -3213,6 +4215,8 @@ static int smb1351_main_charger_probe(struct i2c_client *client,
 
 	INIT_DELAYED_WORK(&chip->chg_remove_work, smb1351_chg_remove_work);
 	INIT_DELAYED_WORK(&chip->hvdcp_det_work, smb1351_hvdcp_det_work);
+	INIT_DELAYED_WORK(&chip->thermal_throttle_work,
+					smb1351_thermal_throttle_work);
 	device_init_wakeup(chip->dev, true);
 	/* probe the device to check if its actually connected */
 	rc = smb1351_read_reg(chip, CHG_REVISION_REG, &reg);
@@ -3242,6 +4246,11 @@ static int smb1351_main_charger_probe(struct i2c_client *client,
 
 	chip->resume_completed = true;
 	mutex_init(&chip->irq_complete);
+	/*
+	 * Must be live before the IRQ is requested below: the APSD handler
+	 * reaches the charging-control hooks, which take this lock.
+	 */
+	mutex_init(&chip->mod_lock);
 
 	batt_psy_cfg.drv_data = chip;
 	batt_psy_cfg.supplied_to = pm_batt_supplied_to;
@@ -3292,7 +4301,16 @@ static int smb1351_main_charger_probe(struct i2c_client *client,
 
 	dump_regs(chip);
 
+	/*
+	 * Publish the chip pointer before the sysfs nodes appear: the show/
+	 * store handlers resolve the chip through chip_host, so the nodes must
+	 * not become visible while it is still NULL.
+	 */
 	chip_host = chip;
+
+	rc = smb1351_mod_sysfs_init(chip);
+	if (rc)
+		pr_err("Couldn't create charging control nodes rc=%d\n", rc);
 
 	pr_info("smb1351 successfully probed. charger=%d, batt=%d version=%s\n",
 			chip->chg_present,
@@ -3398,6 +4416,27 @@ static int smb1351_charger_probe(struct i2c_client *client,
 static int smb1351_charger_remove(struct i2c_client *client)
 {
 	struct smb1351_charger *chip = i2c_get_clientdata(client);
+
+	/*
+	 * Main-charger only: the parallel slave never registers these, and
+	 * mod_lock is not initialised on that path.
+	 */
+	if (!chip->parallel_charger) {
+		/*
+		 * Tear the nodes down first, then clear chip_host, so no
+		 * handler can still be looking at this chip once it is freed.
+		 */
+		smb1351_mod_sysfs_exit(chip);
+		if (READ_ONCE(chip_host) == chip)
+			WRITE_ONCE(chip_host, NULL);
+
+		/*
+		 * Safe to wait here: the nodes are gone, so nothing can be
+		 * holding mod_lock against the worker any more.
+		 */
+		cancel_delayed_work_sync(&chip->thermal_throttle_work);
+		mutex_destroy(&chip->mod_lock);
+	}
 
 	cancel_delayed_work_sync(&chip->chg_remove_work);
 

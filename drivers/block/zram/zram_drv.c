@@ -32,6 +32,8 @@
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
+#include <linux/sysctl.h>
+#include <linux/zram_ir.h>
 
 #include "zram_drv.h"
 
@@ -53,11 +55,57 @@ static unsigned int num_devices = 1;
 static size_t huge_class_size;
 
 static const struct block_device_operations zram_devops;
-static const struct block_device_operations zram_wb_devops;
 
 static void zram_free_page(struct zram *zram, size_t index);
 static int zram_read_from_zspool(struct zram *zram, struct page *page,
 				 u32 index);
+
+#ifdef CONFIG_ZRAM_MULTI_COMP
+static int __maybe_unused one = 1;
+static int __maybe_unused three = 3;
+u8 __read_mostly sysctl_zram_recomp_immediate = 1;
+
+static struct ctl_table zram_sysctl_table[] = {
+	{
+		.procname	= "zram_recomp_immediate",
+		.data		= &sysctl_zram_recomp_immediate,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= &one,
+		.extra2		= &three,
+	},
+};
+
+/*
+ * How many compression priorities the store path may walk before giving up
+ * on a page.  A reclaimer that knows the pages it is writing out are cold
+ * can raise this for its own stores via zram_ir_set_depth(); every other
+ * context follows the sysctl.
+ *
+ * This only ever changes how many algorithms are *tried*, never the size a
+ * result has to beat.  The distinction matters: the store path has no
+ * previously stored object to fall back on, so the huge_class_size test at
+ * the bottom of the compression loop is a compressibility verdict as much as
+ * an escalation trigger.  Lowering it to chase a smaller object would push
+ * pages that compress perfectly well into write_incompressible_page(), i.e.
+ * a full PAGE_SIZE object - the opposite of the intent.  Size goals belong
+ * in the recompression path, which keeps the old object when a retry fails
+ * to beat it.
+ *
+ * The result is clamped against zram->num_active_comps by the caller, so an
+ * out-of-range hint can only ever mean "as deep as this device goes".
+ */
+static u8 zram_ir_depth(void)
+{
+	u8 depth = current->zram_ir_depth;
+
+	if (depth)
+		return depth;
+
+	return sysctl_zram_recomp_immediate + 1;
+}
+#endif //CONFIG_ZRAM_MULTI_COMP
 
 #define slot_dep_map(zram, index) (&(zram)->table[(index)].dep_map)
 
@@ -107,7 +155,7 @@ static void zram_slot_unlock(struct zram *zram, u32 index)
 {
 	unsigned long *lock = &zram->table[index].flags;
 
-	mutex_release(slot_dep_map(zram, index), 1, _RET_IP_);
+	mutex_release(slot_dep_map(zram, index), _RET_IP_);
 	clear_and_wake_up_bit(ZRAM_ENTRY_LOCK, lock);
 }
 
@@ -245,12 +293,17 @@ struct zram_pp_ctl {
 	struct list_head	pp_buckets[NUM_PP_BUCKETS];
 };
 
-static struct zram_pp_ctl *init_pp_ctl(void)
+/*
+ * @gfp lets a caller running under memory pressure avoid GFP_KERNEL here:
+ * this is a ~2K allocation held across the whole sweep, and entering direct
+ * reclaim for it while already reclaiming is the wrong way round.
+ */
+static struct zram_pp_ctl *init_pp_ctl(gfp_t gfp)
 {
 	struct zram_pp_ctl *ctl;
 	u32 idx;
 
-	ctl = kmalloc(sizeof(*ctl), GFP_KERNEL);
+	ctl = kmalloc(sizeof(*ctl), gfp);
 	if (!ctl)
 		return NULL;
 
@@ -496,6 +549,76 @@ out:
 }
 
 #ifdef CONFIG_ZRAM_WRITEBACK
+static ssize_t writeback_limit_enable_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	u64 val;
+	ssize_t ret = -EINVAL;
+
+	if (kstrtoull(buf, 10, &val))
+		return ret;
+
+	down_read(&zram->init_lock);
+	spin_lock(&zram->wb_limit_lock);
+	zram->wb_limit_enable = val;
+	spin_unlock(&zram->wb_limit_lock);
+	up_read(&zram->init_lock);
+	ret = len;
+
+	return ret;
+}
+
+static ssize_t writeback_limit_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	bool val;
+	struct zram *zram = dev_to_zram(dev);
+
+	down_read(&zram->init_lock);
+	spin_lock(&zram->wb_limit_lock);
+	val = zram->wb_limit_enable;
+	spin_unlock(&zram->wb_limit_lock);
+	up_read(&zram->init_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+}
+
+static ssize_t writeback_limit_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	u64 val;
+	ssize_t ret = -EINVAL;
+
+	if (kstrtoull(buf, 10, &val))
+		return ret;
+
+	down_read(&zram->init_lock);
+	spin_lock(&zram->wb_limit_lock);
+	zram->bd_wb_limit = val;
+	spin_unlock(&zram->wb_limit_lock);
+	up_read(&zram->init_lock);
+	ret = len;
+
+	return ret;
+}
+
+static ssize_t writeback_limit_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	u64 val;
+	struct zram *zram = dev_to_zram(dev);
+
+	down_read(&zram->init_lock);
+	spin_lock(&zram->wb_limit_lock);
+	val = zram->bd_wb_limit;
+	spin_unlock(&zram->wb_limit_lock);
+	up_read(&zram->init_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%llu\n", val);
+}
+
 static void reset_bdev(struct zram *zram)
 {
 	struct block_device *bdev;
@@ -619,17 +742,6 @@ static ssize_t backing_dev_store(struct device *dev,
 	zram->backing_dev = backing_dev;
 	zram->bitmap = bitmap;
 	zram->nr_pages = nr_pages;
-	/*
-	 * With writeback feature, zram does asynchronous IO so it's no longer
-	 * synchronous device so let's remove synchronous io flag. Othewise,
-	 * upper layer(e.g., swap) could wait IO completion rather than
-	 * (submit and return), which will cause system sluggish.
-	 * Furthermore, when the IO function returns(e.g., swap_readpage),
-	 * upper layer expects IO was done so it could deallocate the page
-	 * freely but in fact, IO is going on so finally could cause
-	 * use-after-free when the IO is really done.
-	 */
-	zram->disk->fops = &zram_wb_devops;
 	up_write(&zram->init_lock);
 
 	pr_info("setup backing device %s\n", file_name);
@@ -790,7 +902,7 @@ static ssize_t writeback_store(struct device *dev,
 		goto release_init_lock;
 	}
 
-	ctl = init_pp_ctl();
+	ctl = init_pp_ctl(GFP_KERNEL);
 	if (!ctl) {
 		ret = -ENOMEM;
 		goto release_init_lock;
@@ -871,6 +983,10 @@ static ssize_t writeback_store(struct device *dev,
 		zram_set_handle(zram, index, blk_idx);
 		blk_idx = 0;
 		atomic64_inc(&zram->stats.pages_stored);
+		spin_lock(&zram->wb_limit_lock);
+		if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
+			zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
+		spin_unlock(&zram->wb_limit_lock);
 next:
 		zram_slot_unlock(zram, index);
 		release_pp_slot(zram, pps);
@@ -1091,10 +1207,6 @@ static ssize_t max_comp_streams_store(struct device *dev,
 
 static void comp_algorithm_set(struct zram *zram, u32 prio, const char *alg)
 {
-	/* Do not free statically defined compression algorithms */
-	if (zram->comp_algs[prio] != default_compressor)
-		kfree(zram->comp_algs[prio]);
-
 	zram->comp_algs[prio] = alg;
 }
 
@@ -1111,38 +1223,26 @@ static ssize_t __comp_algorithm_show(struct zram *zram, u32 prio, char *buf)
 
 static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 {
-#if 0
-	char *compressor;
+	const char *alg;
 	size_t sz;
 
 	sz = strlen(buf);
 	if (sz >= ZRAM_MAX_ALGO_NAME_SZ)
 		return -E2BIG;
 
-	compressor = kstrdup(buf, GFP_KERNEL);
-	if (!compressor)
-		return -ENOMEM;
-
-	/* ignore trailing newline */
-	if (sz > 0 && compressor[sz - 1] == '\n')
-		compressor[sz - 1] = 0x00;
-
-	if (!zcomp_available_algorithm(compressor)) {
-		kfree(compressor);
+	alg = zcomp_lookup_backend_name(buf);
+	if (!alg)
 		return -EINVAL;
-	}
 
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {
 		up_write(&zram->init_lock);
-		kfree(compressor);
 		pr_info("Can't change algorithm for initialized device\n");
 		return -EBUSY;
 	}
 
-	comp_algorithm_set(zram, prio, compressor);
+	comp_algorithm_set(zram, prio, alg);
 	up_write(&zram->init_lock);
-#endif
 	return 0;
 }
 
@@ -1221,6 +1321,12 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
+	down_write(&zram->init_lock);
+	if (init_done(zram)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
 	/* Lookup priority by algorithm name */
 	if (algo) {
 		s32 p;
@@ -1237,11 +1343,18 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
-	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS)
-		return -EINVAL;
+	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS) {
+		ret = -EINVAL;
+		goto unlock;
+	}
 
 	ret = comp_params_store(zram, prio, level, dict_path);
+	up_write(&zram->init_lock);
 	return ret ? ret : len;
+
+unlock:
+	up_write(&zram->init_lock);
+	return ret;
 }
 
 static ssize_t comp_algorithm_show(struct device *dev,
@@ -1668,7 +1781,7 @@ static int write_same_filled_page(struct zram *zram, unsigned long fill,
 }
 
 static int write_incompressible_page(struct zram *zram, struct page *page,
-				     u32 index)
+				     u32 index, u8 prio)
 {
 	unsigned long handle;
 	void *src;
@@ -1697,6 +1810,7 @@ static int write_incompressible_page(struct zram *zram, struct page *page,
 	zram_set_flag(zram, index, ZRAM_HUGE);
 	zram_set_handle(zram, index, handle);
 	zram_set_obj_size(zram, index, PAGE_SIZE);
+	zram_set_priority(zram, index, prio);
 	zram_slot_unlock(zram, index);
 
 	atomic64_add(PAGE_SIZE, &zram->stats.compr_data_size);
@@ -1713,9 +1827,13 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	unsigned long handle;
 	unsigned int comp_len;
 	void *mem;
-	struct zcomp_strm *zstrm;
+	struct zcomp_strm *zstrm = NULL;
 	unsigned long element;
 	bool same_filled;
+	u8 prio, prio_max = zram->num_active_comps;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	prio_max = min_t(u8, prio_max, zram_ir_depth());
+#endif //CONFIG_ZRAM_MULTI_COMP
 
 	/* First, free memory allocated to this slot (if any) */
 	zram_slot_lock(zram, index);
@@ -1728,48 +1846,68 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	if (same_filled)
 		return write_same_filled_page(zram, element, index);
 
-	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
-	mem = kmap_atomic(page);
-	ret = zcomp_compress(zram->comps[ZRAM_PRIMARY_COMP], zstrm,
-			     mem, &comp_len);
-	kunmap_atomic(mem);
+	for (prio = ZRAM_PRIMARY_COMP; prio < prio_max; prio++) {
+		if (!zram->comps[prio])
+			continue;
 
-	if (unlikely(ret)) {
+		zstrm = zcomp_stream_get(zram->comps[prio]);
+		mem = kmap_atomic(page);
+		ret = zcomp_compress(zram->comps[prio], zstrm,
+				     mem, &comp_len);
+		kunmap_atomic(mem);
+
+		if (unlikely(ret)) {
+			pr_err("Compression failed! err=%d\n", ret);
+			goto out;
+		}
+
+		if (comp_len < huge_class_size)
+			break;
+
 		zcomp_stream_put(zstrm);
-		pr_err("Compression failed! err=%d\n", ret);
-		return ret;
+		zstrm = NULL;
 	}
 
-	if (comp_len >= huge_class_size) {
-		zcomp_stream_put(zstrm);
-		return write_incompressible_page(zram, page, index);
+	if (!zstrm) {
+		if (prio >= zram->num_active_comps) {
+			zram_slot_lock(zram, index);
+			zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+			zram_slot_unlock(zram, index);
+		}
+
+		ret = write_incompressible_page(zram, page, index, prio - 1);
+		goto out;
 	}
 
 	handle = zs_malloc(zram->mem_pool, comp_len,
 			   GFP_NOIO | __GFP_NOWARN |
 			   __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
 	if (IS_ERR_VALUE(handle)) {
-		zcomp_stream_put(zstrm);
-		return PTR_ERR((void *)handle);
+		ret = PTR_ERR((void *)handle);
+		goto out;
 	}
 
 	if (!zram_can_store_page(zram)) {
-		zcomp_stream_put(zstrm);
 		zs_free(zram->mem_pool, handle);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	zs_obj_write(zram->mem_pool, handle, zstrm->buffer, comp_len);
-	zcomp_stream_put(zstrm);
 
 	zram_slot_lock(zram, index);
 	zram_set_handle(zram, index, handle);
 	zram_set_obj_size(zram, index, comp_len);
+	zram_set_priority(zram, index, prio);
 	zram_slot_unlock(zram, index);
 
 	/* Update stats */
 	atomic64_inc(&zram->stats.pages_stored);
 	atomic64_add(comp_len, &zram->stats.compr_data_size);
+
+out:
+	if (zstrm)
+		zcomp_stream_put(zstrm);
 
 	return ret;
 }
@@ -1807,10 +1945,19 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 #define RECOMPRESS_IDLE		(1 << 0)
 #define RECOMPRESS_HUGE		(1 << 1)
 
+/*
+ * Collect up to @max_slots eligible slots into @ctl.  Tracking every eligible
+ * slot on the device costs a pp-slot allocation each and a walk over the whole
+ * disksize, which is fine for an operator-driven sweep but not for a caller
+ * running under memory pressure; such callers bound the walk instead.  Pass
+ * ULONG_MAX for the unbounded behaviour.
+ */
 static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
+				     unsigned long max_slots,
 				     struct zram_pp_ctl *ctl)
 {
 	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+	unsigned long nr_slots = 0;
 	unsigned long index;
 
 	for (index = 0; index < nr_pages; index++) {
@@ -1838,10 +1985,17 @@ static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 			goto next;
 
 		ok = place_pp_slot(zram, ctl, index);
+		if (ok)
+			nr_slots++;
 next:
 		zram_slot_unlock(zram, index);
 		if (!ok)
 			break;
+
+		if (nr_slots >= max_slots)
+			break;
+
+		cond_resched();
 	}
 
 	return 0;
@@ -2111,13 +2265,13 @@ static ssize_t recompress_store(struct device *dev,
 		goto release_init_lock;
 	}
 
-	ctl = init_pp_ctl();
+	ctl = init_pp_ctl(GFP_KERNEL);
 	if (!ctl) {
 		ret = -ENOMEM;
 		goto release_init_lock;
 	}
 
-	scan_slots_for_recompress(zram, mode, prio_max, ctl);
+	scan_slots_for_recompress(zram, mode, prio_max, ULONG_MAX, ctl);
 
 	ret = len;
 	while ((pps = select_pp_slot(ctl))) {
@@ -2153,6 +2307,228 @@ release_init_lock:
 	up_read(&zram->init_lock);
 	return ret;
 }
+
+/*
+ * In-kernel recompression entry points.
+ *
+ * These exist so a reclaimer that already knows what it is swapping out, and
+ * how valuable the owning task is, can drive recompression directly instead
+ * of leaving it to a periodic userspace sweep that has none of that context.
+ *
+ * The per-device locking mirrors recompress_store() exactly.  Two things are
+ * deliberately different:
+ *
+ *  - the scratch page is supplied by the caller, so a pass on a
+ *    memory-pressure path does not have to allocate a page in order to free
+ *    memory, and
+ *  - the slot scan is bounded, because tracking every eligible slot on the
+ *    device costs one allocation per slot.
+ */
+static long zram_ir_recompress_dev(struct zram *zram,
+				   const struct zram_ir_req *req,
+				   unsigned long max_slots)
+{
+	u64 num_recomp_pages = req->max_pages ? req->max_pages : ULLONG_MAX;
+	u32 prio = ZRAM_SECONDARY_COMP;
+	struct zram_pp_ctl *ctl = NULL;
+	struct zram_pp_slot *pps;
+	long attempted = 0;
+	u32 prio_max;
+	int ret = 0;
+
+	down_read(&zram->init_lock);
+	if (!init_done(zram)) {
+		up_read(&zram->init_lock);
+		return -ENODEV;
+	}
+
+	/* Do not permit concurrent post-processing actions. */
+	if (atomic_xchg(&zram->pp_in_progress, 1)) {
+		up_read(&zram->init_lock);
+		return -EAGAIN;
+	}
+
+	/*
+	 * Nothing to escalate to when only the primary algorithm is
+	 * configured.  Checking this before the cast below also keeps the
+	 * signed num_active_comps away from unsigned comparisons.
+	 */
+	if (zram->num_active_comps <= (s8)ZRAM_SECONDARY_COMP) {
+		ret = -ENODEV;
+		goto release_init_lock;
+	}
+	prio_max = min_t(u32, zram->num_active_comps, ZRAM_MAX_COMPS);
+
+	ctl = init_pp_ctl(GFP_NOIO | __GFP_NOWARN);
+	if (!ctl) {
+		ret = -ENOMEM;
+		goto release_init_lock;
+	}
+
+	scan_slots_for_recompress(zram, req->mode, prio_max, max_slots, ctl);
+
+	while ((pps = select_pp_slot(ctl))) {
+		int err = 0;
+
+		if (!num_recomp_pages)
+			break;
+
+		zram_slot_lock(zram, pps->index);
+		if (!zram_test_flag(zram, pps->index, ZRAM_PP_SLOT))
+			goto next;
+
+		err = recompress_slot(zram, pps->index, req->scratch,
+				      &num_recomp_pages, req->threshold,
+				      prio, prio_max);
+		if (!err)
+			attempted++;
+next:
+		zram_slot_unlock(zram, pps->index);
+		release_pp_slot(zram, pps);
+
+		if (err) {
+			ret = err;
+			break;
+		}
+
+		cond_resched();
+	}
+
+release_init_lock:
+	release_pp_ctl(zram, ctl);
+	atomic_set(&zram->pp_in_progress, 0);
+	up_read(&zram->init_lock);
+
+	return ret ? ret : attempted;
+}
+
+/**
+ * zram_ir_recompress - run a bounded recompression sweep on every device
+ * @req: what to sweep and how far, see struct zram_ir_req
+ *
+ * Returns the number of slots recompression was attempted on, which is not
+ * the number of slots that got smaller: recompress_slot() reports success
+ * both when it improved an object and when it decided to keep the one it
+ * already had.  Callers that want the effect should difference
+ * zram_ir_get_stats() around the call.
+ *
+ * Returns -EAGAIN if a device is already busy with post-processing or the
+ * device registry is contended, so a caller on a pressure path never waits.
+ */
+long zram_ir_recompress(const struct zram_ir_req *req)
+{
+	int last_err = -ENODEV;
+	unsigned long max_slots;
+	struct zram *zram;
+	long total = 0;
+	int nr_ok = 0;
+	int id;
+
+	/*
+	 * The mode reaches scan_slots_for_recompress() untranslated, so the
+	 * exported filter bits have to be the internal ones and nothing else.
+	 */
+	BUILD_BUG_ON(ZRAM_IR_IDLE != RECOMPRESS_IDLE);
+	BUILD_BUG_ON(ZRAM_IR_HUGE != RECOMPRESS_HUGE);
+
+	if (!req || !req->scratch)
+		return -EINVAL;
+
+	if (req->mode & ~(u32)(ZRAM_IR_IDLE | ZRAM_IR_HUGE))
+		return -EINVAL;
+
+	/* huge_class_size is only known once a device has been initialised. */
+	if (!huge_class_size)
+		return -ENODEV;
+
+	/*
+	 * Same rejection recompress_store() makes: a threshold at or above the
+	 * huge class asks for an object no algorithm here can produce.
+	 */
+	if (req->threshold >= huge_class_size)
+		return -EINVAL;
+
+	max_slots = req->max_slots ? req->max_slots : ULONG_MAX;
+
+	/*
+	 * zram_index_mutex is what keeps a device in the idr and alive, so it
+	 * is held across the sweep rather than just the lookup (see
+	 * hot_remove_store()).  trylock, because the caller may be reclaiming
+	 * and must not wait behind a device add or remove.
+	 */
+	if (!mutex_trylock(&zram_index_mutex))
+		return -EAGAIN;
+
+	idr_for_each_entry(&zram_index_idr, zram, id) {
+		long ret = zram_ir_recompress_dev(zram, req, max_slots);
+
+		if (ret < 0) {
+			last_err = ret;
+			continue;
+		}
+
+		nr_ok++;
+		total += ret;
+	}
+
+	mutex_unlock(&zram_index_mutex);
+
+	return nr_ok ? total : last_err;
+}
+EXPORT_SYMBOL_GPL(zram_ir_recompress);
+
+/**
+ * zram_ir_get_stats - aggregate accounting over all initialised devices
+ * @stats: filled in on success, zeroed first
+ *
+ * Returns -ENODEV when no device is initialised and -EAGAIN when the device
+ * registry is contended.
+ */
+int zram_ir_get_stats(struct zram_ir_stats *stats)
+{
+	unsigned int nr_comps = ZRAM_MAX_COMPS;
+	struct zram *zram;
+	int id;
+
+	if (!stats)
+		return -EINVAL;
+
+	memset(stats, 0, sizeof(*stats));
+
+	if (!mutex_trylock(&zram_index_mutex))
+		return -EAGAIN;
+
+	idr_for_each_entry(&zram_index_idr, zram, id) {
+		down_read(&zram->init_lock);
+		if (!init_done(zram)) {
+			up_read(&zram->init_lock);
+			continue;
+		}
+
+		stats->compr_bytes += atomic64_read(&zram->stats.compr_data_size);
+		stats->stored_pages += atomic64_read(&zram->stats.pages_stored);
+		stats->huge_pages += atomic64_read(&zram->stats.huge_pages);
+		stats->same_pages += atomic64_read(&zram->stats.same_pages);
+		stats->mem_used_pages += zs_get_total_pages(zram->mem_pool);
+		nr_comps = min_t(unsigned int, nr_comps,
+				 clamp_t(int, zram->num_active_comps,
+					 1, ZRAM_MAX_COMPS));
+		stats->nr_devices++;
+		up_read(&zram->init_lock);
+	}
+
+	mutex_unlock(&zram_index_mutex);
+
+	if (!stats->nr_devices)
+		return -ENODEV;
+
+	stats->nr_comps = nr_comps;
+	stats->ir_depth = min_t(unsigned int,
+				sysctl_zram_recomp_immediate + 1u, nr_comps);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zram_ir_get_stats);
 #endif
 
 static void zram_bio_discard(struct zram *zram, struct bio *bio)
@@ -2174,7 +2550,7 @@ static void zram_bio_discard(struct zram *zram, struct bio *bio)
 	 */
 	if (offset) {
 		if (n <= (PAGE_SIZE - offset))
-			return;
+			goto end_bio;
 
 		n -= (PAGE_SIZE - offset);
 		index++;
@@ -2189,6 +2565,7 @@ static void zram_bio_discard(struct zram *zram, struct bio *bio)
 		n -= PAGE_SIZE;
 	}
 
+end_bio:
 	bio_endio(bio);
 }
 
@@ -2215,7 +2592,6 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 		}
 		flush_dcache_page(bvec->bv_page);
 	} else {
-		atomic64_inc(&zram->stats.num_writes);
 		ret = zram_bvec_write(zram, bvec, index, offset, bio);
 		if (unlikely(ret < 0)) {
 			atomic64_inc(&zram->stats.failed_writes);
@@ -2330,12 +2706,8 @@ static void zram_destroy_comps(struct zram *zram)
 		zram->num_active_comps--;
 	}
 
-	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
-		/* Do not free statically defined compression algorithms */
-		if (zram->comp_algs[prio] != default_compressor)
-			kfree(zram->comp_algs[prio]);
+	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++)
 		zram->comp_algs[prio] = NULL;
-	}
 
 	zram_comp_params_reset(zram);
 }
@@ -2485,12 +2857,6 @@ static const struct block_device_operations zram_devops = {
 	.owner = THIS_MODULE
 };
 
-static const struct block_device_operations zram_wb_devops = {
-	.open = zram_open,
-	.swap_slot_free_notify = zram_slot_free_notify,
-	.owner = THIS_MODULE
-};
-
 static DEVICE_ATTR_WO(compact);
 static DEVICE_ATTR_RW(disksize);
 static DEVICE_ATTR_RO(initstate);
@@ -2503,6 +2869,8 @@ static DEVICE_ATTR_RW(comp_algorithm);
 #ifdef CONFIG_ZRAM_WRITEBACK
 static DEVICE_ATTR_RW(backing_dev);
 static DEVICE_ATTR_WO(writeback);
+static DEVICE_ATTR_RW(writeback_limit);
+static DEVICE_ATTR_RW(writeback_limit_enable);
 #endif
 #ifdef CONFIG_ZRAM_MULTI_COMP
 static DEVICE_ATTR_RW(recomp_algorithm);
@@ -2523,6 +2891,8 @@ static struct attribute *zram_disk_attrs[] = {
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_backing_dev.attr,
 	&dev_attr_writeback.attr,
+	&dev_attr_writeback_limit.attr,
+	&dev_attr_writeback_limit_enable.attr,
 #endif
 	&dev_attr_io_stat.attr,
 	&dev_attr_mm_stat.attr,
@@ -2560,6 +2930,9 @@ static int zram_add(void)
 	device_id = ret;
 
 	init_rwsem(&zram->init_lock);
+#ifdef CONFIG_ZRAM_WRITEBACK
+	spin_lock_init(&zram->wb_limit_lock);
+#endif
 	queue = blk_alloc_queue(GFP_KERNEL);
 	if (!queue) {
 		pr_err("Error allocating disk queue for device %d\n",
@@ -2581,10 +2954,8 @@ static int zram_add(void)
 
 	zram->disk->major = zram_major;
 	zram->disk->first_minor = device_id;
-	zram->disk->minors = 1;
 	zram->disk->fops = &zram_devops;
 	zram->disk->queue = queue;
-	zram->disk->queue->queuedata = zram;
 	zram->disk->private_data = zram;
 	snprintf(zram->disk->disk_name, 16, "zram%d", device_id);
 	atomic_set(&zram->pp_in_progress, 0);
@@ -2813,6 +3184,16 @@ static int __init zram_init(void)
 			goto out_error;
 		num_devices--;
 	}
+
+#ifdef CONFIG_ZRAM_MULTI_COMP
+#define ZRAM_IR_VERSION "1.2"
+#define ZRAM_IR_PROGNAME "ZRAM Immediate Recompression (ZRAM-IR)"
+#define ZRAM_IR_AUTHOR   "Masahito Suzuki"
+	printk(KERN_INFO "%s %s by %s\n",
+		ZRAM_IR_PROGNAME, ZRAM_IR_VERSION, ZRAM_IR_AUTHOR);
+	__register_sysctl_init("vm", zram_sysctl_table,
+                 "zram_ir_sysctl_table");
+#endif //CONFIG_ZRAM_MULTI_COMP
 
 	return 0;
 

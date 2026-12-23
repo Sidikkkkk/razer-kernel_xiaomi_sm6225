@@ -44,7 +44,7 @@
  * Consider buddies to be cache hot, decreases the likeliness of a
  * cache buddy being migrated away, increases cache locality.
  */
-#define SCHED_FEAT_CACHE_HOT_BUDDY 0
+#define SCHED_FEAT_CACHE_HOT_BUDDY 1
 
 /*
  * Delay dequeueing tasks until they get selected or woken.
@@ -58,13 +58,14 @@
 #define SCHED_FEAT_DELAY_DEQUEUE 1
 #define SCHED_FEAT_DELAY_ZERO 1
 
+#define SCHED_FEAT_PARANOID_AVG 0
+
 /*
  * Allow wakeup-time preemption of the current task:
  */
 #define SCHED_FEAT_WAKEUP_PREEMPTION 1
 
 #define SCHED_FEAT_HRTICK 0
-#define SCHED_FEAT_DOUBLE_TICK 0
 
 /*
  * Decrement CPU capacity based on time not spent running tasks
@@ -76,11 +77,6 @@
  * using the scheduler IPI. Reduces rq->lock contention/bounces.
  */
 #define SCHED_FEAT_TTWU_QUEUE 0
-
-/*
- * When doing wakeups, attempt to limit superfluous scans of the LLC domain.
- */
-#define SCHED_FEAT_SIS_PROP 1
 
 /*
  * Issue a WARN when we do multiple update_rq_clock() calls
@@ -107,6 +103,45 @@
 #define SCHED_FEAT_RT_RUNTIME_SHARE 0
 #define SCHED_FEAT_LB_MIN 0
 #define SCHED_FEAT_ATTACH_AGE_LOAD 1
+
+/*
+ * Advance detach_tasks()' scan window by rotating the examined block to the
+ * head of cfs_tasks, instead of moving each rejected task there one by one.
+ *
+ * Both schemes give the same coverage -- a later balance pass resumes where
+ * the previous one stopped -- but the per-reject move costs one list
+ * operation per rejected task under rq_lock, where a block rotation costs
+ * one per scan.  It also keeps the list order independent of migration
+ * outcome, which the per-reject move does not.
+ *
+ * Turn off to get the upstream per-reject list_move() behaviour.
+ */
+#define SCHED_FEAT_LB_ROTATE_BLOCK 1
+
+/*
+ * Compare a migration candidate's cost against the remaining imbalance budget
+ * directly, instead of relaxing the comparison by sd->nr_balance_failed.
+ *
+ * The upstream relaxation halves the candidate's apparent cost once per
+ * recorded balance failure, so a task larger than the budget is eventually
+ * let through.  nr_balance_failed is reset on *any* successful migration at
+ * that domain, so a steady supply of cheap-to-move tasks keeps resetting it
+ * and the relaxation never reaches the expensive ones: they are considered
+ * only once nothing cheaper is left.
+ *
+ * That relaxation is also the only way an over-budget task ever moves under
+ * migrate_load/migrate_util, since imbalanced_active_balance() escalates for
+ * migrate_task only.  So dropping it alone would leave a task larger than the
+ * imbalance permanently unmovable; detach_tasks() replaces the guarantee with
+ * an explicit one -- a scan that admits nothing concedes to the smallest
+ * overshoot it saw.  That asks the candidates actually present instead of a
+ * domain counter, so no other task's success can defer it, and it acts on the
+ * first scan that admits nothing rather than once enough failures have been
+ * recorded.
+ *
+ * Turn off to get the upstream shr_bound() relaxation.
+ */
+#define SCHED_FEAT_LB_STRICT_BUDGET 1
 
 #define SCHED_FEAT_WA_IDLE 1
 #define SCHED_FEAT_WA_WEIGHT 1
@@ -147,3 +182,22 @@
  * RT class.
  */
 #define SCHED_FEAT_SCHEDTUNE_BOOST_HOLD_ALL 0
+
+/*
+ * Do newidle balancing proportional to its success rate using randomization.
+ */
+#define SCHED_FEAT_NI_RANDOM 1
+#define SCHED_FEAT_NI_RATE 1
+
+/*
+ * Classify tasks into three multi-level feedback queues and take the EEVDF
+ * request size from the queue instead of sysctl_sched_base_slice. A task the
+ * classifier finds interactive gets a shorter request, hence an earlier
+ * virtual deadline, and is picked sooner and more often for shorter turns; a
+ * CPU-bound one gets a longer request and runs in fewer, longer turns. The
+ * share each task receives still follows its weight, and eligibility still
+ * bounds how long any of them waits.
+ *
+ * See kernel/sched/mlfq_sched.h.
+ */
+#define SCHED_FEAT_MLFQ 1

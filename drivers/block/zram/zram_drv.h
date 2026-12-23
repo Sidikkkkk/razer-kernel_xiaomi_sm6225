@@ -74,8 +74,6 @@ struct zram_table_entry {
 
 struct zram_stats {
 	atomic64_t compr_data_size;	/* compressed size of pages stored */
-	atomic64_t num_reads;	/* failed + successful */
-	atomic64_t num_writes;	/* --do-- */
 	atomic64_t failed_reads;	/* can happen when memory is too low */
 	atomic64_t failed_writes;	/* can happen when memory is too low */
 	atomic64_t notify_free;	/* no. of swap slot free notifications */
@@ -141,6 +139,4 @@ struct zram {
 #endif
 	atomic_t pp_in_progress;
 };
-
-void zram_entry_free(struct zram *zram, struct zram_entry *entry);
 #endif

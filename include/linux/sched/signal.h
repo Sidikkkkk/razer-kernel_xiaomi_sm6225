@@ -232,6 +232,18 @@ struct signal_struct {
 	struct mm_struct *oom_mm;	/* recorded mm when the thread group got
 					 * killed by the oom killer */
 
+#ifdef CONFIG_ANDROID_TAGLMK
+	/*
+	 * TAGLMK task classification cache: bits 7:0 hold the class, bits 31:8
+	 * the pin list generation it was decided against.  Read and written
+	 * with single accesses so a reader can never observe a torn value, and
+	 * every writer computes the same answer from the same inputs, so the
+	 * race between them is harmless.  Generations start at one, which makes
+	 * the zero this is allocated with mean "never classified".
+	 */
+	u32 taglmk_class;
+#endif
+
 	struct mutex cred_guard_mutex;	/* guard against foreign influences on
 					 * credential calculations
 					 * (notably. ptrace) */
@@ -681,6 +693,8 @@ static inline int thread_group_empty(struct task_struct *p)
 
 extern struct sighand_struct *__lock_task_sighand(struct task_struct *tsk,
 							unsigned long *flags);
+
+extern bool thread_group_exited(struct pid *pid);
 
 static inline struct sighand_struct *lock_task_sighand(struct task_struct *tsk,
 						       unsigned long *flags)

@@ -1,11 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * fs/kernfs/file.c - kernfs file implementation
  *
  * Copyright (c) 2001-3 Patrick Mochel
  * Copyright (c) 2007 SUSE Linux Products GmbH
  * Copyright (c) 2007, 2013 Tejun Heo <tj@kernel.org>
- *
- * This file is released under the GPLv2.
  */
 
 #include <linux/fs.h>
@@ -282,10 +281,10 @@ static ssize_t kernfs_fop_read(struct file *file, char __user *user_buf,
 static ssize_t kernfs_fop_write(struct file *file, const char __user *user_buf,
 				size_t count, loff_t *ppos)
 {
-	char buf_onstack[SZ_4K + 1] __aligned(sizeof(long));
 	struct kernfs_open_file *of = kernfs_of(file);
 	const struct kernfs_ops *ops;
 	ssize_t len;
+	char buf_onstack[SZ_4K + 1] __aligned(sizeof(long));
 	char *buf;
 
 	if (of->atomic_write_len) {
@@ -296,17 +295,16 @@ static ssize_t kernfs_fop_write(struct file *file, const char __user *user_buf,
 		len = min_t(size_t, count, PAGE_SIZE);
 	}
 
-	buf = of->prealloc_buf;
-	if (buf) {
-		mutex_lock(&of->prealloc_mutex);
+	if (len < sizeof(buf_onstack)) {
+		buf = buf_onstack;
 	} else {
-		if (len < ARRAY_SIZE(buf_onstack)) {
-			buf = buf_onstack;
-		} else {
+		buf = of->prealloc_buf;
+		if (buf)
+			mutex_lock(&of->prealloc_mutex);
+		else
 			buf = kmalloc(len + 1, GFP_KERNEL);
-			if (!buf)
-				return -ENOMEM;
-		}
+		if (!buf)
+			return -ENOMEM;
 	}
 
 	if (copy_from_user(buf, user_buf, len)) {
@@ -922,7 +920,7 @@ repeat:
 		 * have the matching @file available.  Look up the inodes
 		 * and generate the events manually.
 		 */
-		inode = ilookup(info->sb, kn->id.ino);
+		inode = ilookup(info->sb, kernfs_ino(kn));
 		if (!inode)
 			continue;
 
@@ -930,7 +928,7 @@ repeat:
 		if (parent) {
 			struct inode *p_inode;
 
-			p_inode = ilookup(info->sb, parent->id.ino);
+			p_inode = ilookup(info->sb, kernfs_ino(parent));
 			if (p_inode) {
 				fsnotify(p_inode, FS_MODIFY | FS_EVENT_ON_CHILD,
 					 inode, FSNOTIFY_EVENT_INODE, kn->name, 0);

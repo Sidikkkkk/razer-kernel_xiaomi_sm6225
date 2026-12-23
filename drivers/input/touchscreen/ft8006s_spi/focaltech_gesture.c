@@ -33,10 +33,11 @@
 * 1.Included header files
 *****************************************************************************/
 #include "focaltech_core.h"
+/*
 #ifdef CONFIG_TP_COMMON
 #include <linux/input/tp_common.h>
 #endif
-
+*/
 /******************************************************************************
 * Private constant and macro definitions using #define
 *****************************************************************************/
@@ -98,10 +99,12 @@ static struct fts_gesture_st fts_gesture_data;
 /*****************************************************************************
 * Global variable or extern global variabls/functions
 *****************************************************************************/
+extern void set_lcd_reset_gpio_keep_high(bool en);
 
 /*****************************************************************************
 * Static function prototypes
 *****************************************************************************/
+/*
 #ifdef CONFIG_TP_COMMON
 static ssize_t double_tap_show(struct kobject *kobj,
                                struct kobj_attribute *attr, char *buf)
@@ -128,7 +131,7 @@ static struct tp_common_ops double_tap_ops = {
 	.store = double_tap_store
 };
 #endif
-
+*/
 static ssize_t fts_gesture_show(
     struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -156,9 +159,11 @@ static ssize_t fts_gesture_store(
     if (FTS_SYSFS_ECHO_ON(buf)) {
         FTS_DEBUG("enable gesture");
         ts_data->gesture_mode = ENABLE;
+        set_lcd_reset_gpio_keep_high(true);
     } else if (FTS_SYSFS_ECHO_OFF(buf)) {
         FTS_DEBUG("disable gesture");
         ts_data->gesture_mode = DISABLE;
+        set_lcd_reset_gpio_keep_high(false);
     }
     mutex_unlock(&ts_data->input_dev->mutex);
 
@@ -380,6 +385,8 @@ int fts_gesture_suspend(struct fts_ts_data *ts_data)
     int i = 0;
     u8 state = 0xFF;
 
+    set_lcd_reset_gpio_keep_high(true);
+
     FTS_FUNC_ENTER();
     if (enable_irq_wake(ts_data->irq)) {
         FTS_DEBUG("enable_irq_wake(irq:%d) fail", ts_data->irq);
@@ -454,11 +461,11 @@ int fts_gesture_switch(struct input_dev *dev, unsigned int type, unsigned int co
 int fts_gesture_init(struct fts_ts_data *ts_data)
 {
     struct input_dev *input_dev = ts_data->input_dev;
-
+/*
 #ifdef CONFIG_TP_COMMON
     int ret;
 #endif
-
+*/
     FTS_FUNC_ENTER();
 
     input_dev->event =fts_gesture_switch;
@@ -495,7 +502,7 @@ int fts_gesture_init(struct fts_ts_data *ts_data)
     __set_bit(KEY_GESTURE_Z, input_dev->keybit);
 
     fts_create_gesture_sysfs(ts_data->dev);
-
+/*
 #ifdef CONFIG_TP_COMMON
     ret = tp_common_set_double_tap_ops(&double_tap_ops);
     if (ret < 0) {
@@ -503,7 +510,7 @@ int fts_gesture_init(struct fts_ts_data *ts_data)
                   __func__, ret);
     }
 #endif
-
+*/
     memset(&fts_gesture_data, 0, sizeof(struct fts_gesture_st));
     ts_data->gesture_mode = FTS_GESTURE_EN;
 
