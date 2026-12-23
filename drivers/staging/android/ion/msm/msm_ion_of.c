@@ -75,8 +75,10 @@ static struct ion_heap_desc ion_heap_meta[] = {
 };
 #endif
 
-static struct ion_heap_data heap_query_data[ARRAY_SIZE(ion_heap_meta)] __cacheline_aligned;
 #ifdef CONFIG_OF
+
+static struct ion_heap_data heap_query_data[ARRAY_SIZE(ion_heap_meta)] __cacheline_aligned;
+
 #define MAKE_HEAP_TYPE_MAPPING(h) { .name = #h, \
 			.heap_type = ION_HEAP_TYPE_##h, }
 

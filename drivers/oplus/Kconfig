@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2018-2020 Oplus. All rights reserved.
+
+config OPLUS_OPROJECT
+	bool "oplus project"
+	depends on OPLUS
+	default y
+	help
+	  Expose /proc/oplusVersion project info nodes for ColorOS/OOS ports.
+
+config OPLUS_NANDSWAP
+	bool "nandswap feature"
+	depends on OPLUS && SWAP
+	default y
+	help
+	  Enable Oplus NandSwap (RAM Expansion) support via /proc/nandswap.
+
+config OPLUS_NANDSWAP_DEBUG
+	bool "nandswap debug"
+	depends on OPLUS_NANDSWAP && F2FS_FS
+	default n
+	help
+	  Enable verbose NandSwap debug logging.
+
+config OPLUS_STUB_NODES
+	bool "oplus missing nodes stubs"
+	depends on OPLUS
+	default y
+	help
+	  Provide procfs and sysfs (oplus_chg) compatibility nodes for ColorOS/OOS.

@@ -22,11 +22,44 @@
 	{ PSI_CPU_SOME, "cpu_some" },	\
 	{ PSI_NONIDLE, "non_idle" })
 
-TRACE_EVENT(psi_update_trigger_growth,
+TRACE_EVENT(psi_window_vmstat,
 
-	TP_PROTO(struct psi_trigger *t, u64 now, u64 growth),
+	TP_PROTO(u64 mem_some, u64 mem_full, const char *zone_name, u64 high,
+		u64 free, u64 cma, u64 file),
 
-	TP_ARGS(t, now, growth),
+	TP_ARGS(mem_some, mem_full, zone_name, high, free, cma, file),
+
+	TP_STRUCT__entry(
+		__field(u64, mem_some)
+		__field(u64, mem_full)
+		__string(name, zone_name)
+		__field(u64, high)
+		__field(u64, free)
+		__field(u64, cma)
+		__field(u64, file)
+	),
+
+	TP_fast_assign(
+		__entry->mem_some = mem_some;
+		__entry->mem_full = mem_full;
+		__assign_str(name, zone_name);
+		__entry->high = high;
+		__entry->free = free;
+		__entry->cma = cma;
+		__entry->file = file;
+	),
+
+	TP_printk("%16s: MEMSOME: %9lluns MEMFULL: %9lluns High: %9llukB Free: %9llukB CMA: %8llukB File: %9llukB",
+		__get_str(name), __entry->mem_some, __entry->mem_full,
+		__entry->high, __entry->free, __entry->cma, __entry->file
+	)
+);
+
+TRACE_EVENT(psi_event,
+
+	TP_PROTO(enum psi_states state, u64 threshold),
+
+	TP_ARGS(state, threshold),
 
 	TP_STRUCT__entry(
 		__field(enum psi_states, state)

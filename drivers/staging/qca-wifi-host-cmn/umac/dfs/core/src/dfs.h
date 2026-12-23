@@ -1673,12 +1673,14 @@ int dfs_get_random_bin5_dur(struct wlan_dfs *dfs,
  * @dfs: Pointer to wlan_dfs structure.
  * @dl: Pointer to dfs_delayline structure.
  */
-#ifdef DFS_DEBUG
+#if defined(WLAN_DFS_PARTIAL_OFFLOAD) && defined(DFS_DEBUG)
 void dfs_print_delayline(struct wlan_dfs *dfs,
 		struct dfs_delayline *dl);
 #else
-static inline void dfs_print_delayline(struct wlan_dfs *dfs,
-		struct dfs_delayline *dl) {}
+static inline
+void dfs_print_delayline(struct wlan_dfs *dfs, struct dfs_delayline *dl)
+{
+}
 #endif
 
 /**
@@ -1703,6 +1705,7 @@ void dfs_print_filter(struct wlan_dfs *dfs,
 static inline void dfs_print_filter(struct wlan_dfs *dfs,
 		struct dfs_filter *rf) {}
 #endif
+
 /**
  * dfs_getchanstate() - Get chan state.
  * @dfs: Pointer to wlan_dfs structure.

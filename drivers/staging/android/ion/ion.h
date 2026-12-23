@@ -22,8 +22,8 @@
 #include <linux/types.h>
 #include <linux/miscdevice.h>
 #include <linux/bitops.h>
-#include <linux/vmstat.h>
 #include <linux/msm_dma_iommu_mapping.h>
+#include <linux/vmstat.h>
 #include "ion_kernel.h"
 #include "../uapi/ion.h"
 #include "../uapi/msm_ion.h"

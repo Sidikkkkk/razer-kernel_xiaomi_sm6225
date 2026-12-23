@@ -48,7 +48,7 @@ enum utf8_normalization {
 };
 
 struct unicode_map {
-	unsigned int version;
+	int version;
 	const struct utf8data *ntab[UTF8_NMAX];
 	const struct utf8data_table *tables;
 };

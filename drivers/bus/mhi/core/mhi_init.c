@@ -323,24 +323,12 @@ static const struct attribute_group mhi_sysfs_group = {
 	.attrs = mhi_sysfs_attrs,
 };
 
-int mhi_create_sysfs(struct mhi_controller *mhi_cntrl)
+void mhi_create_sysfs(struct mhi_controller *mhi_cntrl)
 {
-	int ret;
-
-	ret = sysfs_create_group(&mhi_cntrl->mhi_dev->dev.kobj,
-				 &mhi_sysfs_group);
-	if (ret)
-		return ret;
-
-	if (mhi_cntrl->mhi_tsync) {
-		ret = sysfs_create_group(&mhi_cntrl->mhi_dev->dev.kobj,
-					 &mhi_tsync_group);
-		if (ret)
-			sysfs_remove_group(&mhi_cntrl->mhi_dev->dev.kobj,
-					   &mhi_sysfs_group);
-	}
-
-	return ret;
+	sysfs_create_group(&mhi_cntrl->mhi_dev->dev.kobj, &mhi_sysfs_group);
+	if (mhi_cntrl->mhi_tsync)
+		sysfs_create_group(&mhi_cntrl->mhi_dev->dev.kobj,
+				   &mhi_tsync_group);
 }
 
 void mhi_destroy_sysfs(struct mhi_controller *mhi_cntrl)
@@ -1584,8 +1572,7 @@ int of_register_mhi_controller(struct mhi_controller *mhi_cntrl)
 	INIT_WORK(&mhi_cntrl->st_worker, mhi_pm_st_worker);
 	init_waitqueue_head(&mhi_cntrl->state_event);
 
-	mhi_cntrl->wq = alloc_ordered_workqueue("mhi_w",
-						WQ_MEM_RECLAIM | WQ_HIGHPRI);
+	mhi_cntrl->wq = alloc_ordered_workqueue("mhi_w", WQ_HIGHPRI);
 	if (!mhi_cntrl->wq)
 		goto error_alloc_cmd;
 

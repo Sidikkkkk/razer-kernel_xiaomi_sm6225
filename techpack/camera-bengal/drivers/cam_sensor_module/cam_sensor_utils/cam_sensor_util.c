@@ -163,9 +163,9 @@ int32_t cam_sensor_handle_random_write(
 	struct i2c_settings_list  *i2c_list;
 	int32_t rc = 0, cnt, payload_count;
 
-    payload_count = cam_cmd_i2c_random_wr->header.count;
+	payload_count = cam_cmd_i2c_random_wr->header.count;
 	i2c_list = cam_sensor_get_i2c_ptr(i2c_reg_settings,
-		payload_count);
+						payload_count);
 	if (i2c_list == NULL ||
 		i2c_list->i2c_settings.reg_setting == NULL) {
 		CAM_ERR(CAM_SENSOR, "Failed in allocating i2c_list");
@@ -203,9 +203,9 @@ static int32_t cam_sensor_handle_continuous_write(
 	struct i2c_settings_list *i2c_list;
 	int32_t rc = 0, cnt, payload_count;
 
-    payload_count = cam_cmd_i2c_continuous_wr->header.count;
+	payload_count = cam_cmd_i2c_continuous_wr->header.count;
 	i2c_list = cam_sensor_get_i2c_ptr(i2c_reg_settings,
-		payload_count);
+						payload_count);
 	if (i2c_list == NULL ||
 		i2c_list->i2c_settings.reg_setting == NULL) {
 		CAM_ERR(CAM_SENSOR, "Failed in allocating i2c_list");

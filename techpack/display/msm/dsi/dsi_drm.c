@@ -140,6 +140,8 @@ static void convert_to_dsi_mode(const struct drm_display_mode *drm_mode,
 void dsi_convert_to_drm_mode(const struct dsi_display_mode *dsi_mode,
 				struct drm_display_mode *drm_mode)
 {
+	bool video_mode = (dsi_mode->panel_mode == DSI_OP_VIDEO_MODE);
+
 	memset(drm_mode, 0, sizeof(*drm_mode));
 
 	drm_mode->hdisplay = dsi_mode->timing.h_active;
@@ -188,7 +190,10 @@ void dsi_convert_to_drm_mode(const struct dsi_display_mode *dsi_mode,
 		drm_mode->flags |= DRM_MODE_FLAG_CMD_MODE_PANEL;
 
 	/* set mode name */
-	*drm_mode->name = '\0';
+	snprintf(drm_mode->name, DRM_DISPLAY_MODE_LEN, "%dx%dx%dx%d%s",
+			drm_mode->hdisplay, drm_mode->vdisplay,
+			drm_mode->vrefresh, drm_mode->clock,
+			video_mode ? "vid" : "cmd");
 }
 
 static int dsi_bridge_attach(struct drm_bridge *bridge)
@@ -255,22 +260,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		       c_bridge->id, rc);
 		return;
 	}
-/*
-#ifdef CONFIG_TARGET_PROJECT_C3Q
-	if (c_bridge->display->is_prim_display && atomic_read(&prim_panel_is_on)) {
-		cancel_delayed_work_sync(&prim_panel_work);
-		__pm_relax(&prim_panel_wakelock);
-		if (c_bridge->display->panel->panel_mode == DSI_OP_VIDEO_MODE) {
-			DSI_DEBUG("skip set display config for video panel in fpc\n");
-			return;
-		} else if (c_bridge->display->panel->panel_mode == DSI_OP_CMD_MODE &&
-			c_bridge->dsi_mode.dsi_mode_flags != DSI_MODE_FLAG_DMS) {
-			DSI_DEBUG("skip set display config because timming not switch for command panel\n");
-			return;
-		}
-	}
-#endif
-*/
+
 	if (c_bridge->dsi_mode.dsi_mode_flags &
 		(DSI_MODE_FLAG_SEAMLESS | DSI_MODE_FLAG_VRR |
 		 DSI_MODE_FLAG_DYN_CLK)) {
@@ -328,6 +318,11 @@ int dsi_bridge_interface_enable(int timeout)
 {
 	int ret = 0;
 
+	if (!gbridge) {
+		DSI_ERR("primary dsi bridge not initialized\n");
+		return -ENODEV;
+	}
+
 	ret = wait_event_timeout(resume_wait_q,
 		!atomic_read(&resume_pending),
 		msecs_to_jiffies(WAIT_RESUME_TIMEOUT));
@@ -357,20 +352,26 @@ int dsi_bridge_interface_enable(int timeout)
 }
 EXPORT_SYMBOL(dsi_bridge_interface_enable);
 #endif
+
+/*
+ * Xiaomi's DisplayFeature HAL reads the connector's panel_info attribute to
+ * learn which panel it drives. drm_sysfs.c strips the "qcom,mdss_" prefix off
+ * this string and appends "_display" to build the name of the calibration file
+ * it loads from /vendor/etc - for c3q that is
+ * dsi_panel_c3q_35_02_0a_fhdp_video_display_mi.xml, which carries the wpCalib
+ * and gabb PCC coefficients. Leave this op out and drm_get_panel_info() returns
+ * 0, panel_info reads back empty, and the HAL programs a zeroed PCC matrix.
+ */
 static int dsi_bridge_get_panel_info(struct drm_bridge *bridge, char *buf)
 {
-	int rc = 0;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 
-	if (!c_bridge) {
+	if (!c_bridge || !c_bridge->display || !c_bridge->display->name) {
 		DSI_ERR("Invalid params\n");
-		return rc;
+		return 0;
 	}
 
-	if (c_bridge->display->name)
-		return snprintf(buf, PAGE_SIZE, c_bridge->display->name);
-
-	return rc;
+	return snprintf(buf, PAGE_SIZE, "%s", c_bridge->display->name);
 }
 
 static void dsi_bridge_enable(struct drm_bridge *bridge)
@@ -505,18 +506,6 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 #ifdef CONFIG_TARGET_PROJECT_C3Q
 	if (c_bridge->display->is_prim_display)
 		atomic_set(&prim_panel_is_on, false);
-}
-
-static void prim_panel_off_delayed_work(struct work_struct *work)
-{
-	//mutex_lock(&gbridge->base.lock);
-	if (atomic_read(&prim_panel_is_on)) {
-		dsi_bridge_post_disable(&gbridge->base);
-		__pm_relax(&prim_panel_wakelock);
-		//mutex_unlock(&gbridge->base.lock);
-		return;
-	}
-	//mutex_unlock(&gbridge->base.lock);
 #endif
 }
 
@@ -729,6 +718,7 @@ static const struct drm_bridge_funcs dsi_bridge_ops = {
 	.disable      = dsi_bridge_disable,
 	.post_disable = dsi_bridge_post_disable,
 	.mode_set     = dsi_bridge_mode_set,
+	.disp_get_panel_info = dsi_bridge_get_panel_info,
 };
 
 int dsi_conn_set_info_blob(struct drm_connector *connector,
@@ -1263,21 +1253,7 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
 	}
 
 	encoder->bridge = &bridge->base;
-/*
-#ifdef CONFIG_TARGET_PROJECT_C3Q
-	encoder->bridge->is_dsi_drm_bridge = true;
-	mutex_init(&encoder->bridge->lock);
 
-	if (display->is_prim_display) {
-		gbridge = bridge;
-		atomic_set(&resume_pending, 0);
-		wakeup_source_init(&prim_panel_wakelock, "prim_panel_wakelock");
-		atomic_set(&prim_panel_is_on, false);
-		init_waitqueue_head(&resume_wait_q);
-		INIT_DELAYED_WORK(&prim_panel_work, prim_panel_off_delayed_work);
-	}
-#endif
-*/
 	return bridge;
 error_free_bridge:
 	kfree(bridge);

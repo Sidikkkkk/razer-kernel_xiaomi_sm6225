@@ -281,9 +281,9 @@ static inline gfp_t readahead_gfp_mask(struct address_space *x)
 
 typedef int filler_t(void *, struct page *);
 
-pgoff_t page_cache_next_hole(struct address_space *mapping,
+pgoff_t page_cache_next_miss(struct address_space *mapping,
 			     pgoff_t index, unsigned long max_scan);
-pgoff_t page_cache_prev_hole(struct address_space *mapping,
+pgoff_t page_cache_prev_miss(struct address_space *mapping,
 			     pgoff_t index, unsigned long max_scan);
 
 #define FGP_ACCESSED		0x00000001
@@ -404,17 +404,17 @@ static inline unsigned find_get_pages(struct address_space *mapping,
 unsigned find_get_pages_contig(struct address_space *mapping, pgoff_t start,
 			       unsigned int nr_pages, struct page **pages);
 unsigned find_get_pages_range_tag(struct address_space *mapping, pgoff_t *index,
-			pgoff_t end, int tag, unsigned int nr_pages,
+			pgoff_t end, xa_mark_t tag, unsigned int nr_pages,
 			struct page **pages);
 static inline unsigned find_get_pages_tag(struct address_space *mapping,
-			pgoff_t *index, int tag, unsigned int nr_pages,
+			pgoff_t *index, xa_mark_t tag, unsigned int nr_pages,
 			struct page **pages)
 {
 	return find_get_pages_range_tag(mapping, index, (pgoff_t)-1, tag,
 					nr_pages, pages);
 }
 unsigned find_get_entries_tag(struct address_space *mapping, pgoff_t start,
-			int tag, unsigned int nr_entries,
+			xa_mark_t tag, unsigned int nr_entries,
 			struct page **entries, pgoff_t *indices);
 
 struct page *grab_cache_page_write_begin(struct address_space *mapping,
@@ -681,162 +681,6 @@ static inline int add_to_page_cache(struct page *page,
 	if (unlikely(error))
 		__ClearPageLocked(page);
 	return error;
-}
-
-/**
- * struct readahead_control - Describes a readahead request.
- *
- * A readahead request is for consecutive pages.  Filesystems which
- * implement the ->readahead method should call readahead_page() or
- * readahead_page_batch() in a loop and attempt to start I/O against
- * each page in the request.
- *
- * Most of the fields in this struct are private and should be accessed
- * by the functions below.
- *
- * @file: The file, used primarily by network filesystems for authentication.
- *	  May be NULL if invoked internally by the filesystem.
- * @mapping: Readahead this filesystem object.
- * @ra: File readahead state.  May be NULL.
- */
-struct readahead_control {
-	struct file *file;
-	struct address_space *mapping;
-	struct file_ra_state *ra;
-/* private: use the readahead_* accessors instead */
-	pgoff_t _index;
-	unsigned int _nr_pages;
-	unsigned int _batch_count;
-};
-
-#define DEFINE_READAHEAD(ractl, f, r, m, i)				\
-	struct readahead_control ractl = {				\
-		.file = f,						\
-		.mapping = m,						\
-		.ra = r,						\
-		._index = i,						\
-	}
-
-#define VM_READAHEAD_PAGES	(SZ_128K / PAGE_SIZE)
-
-void page_cache_ra_unbounded(struct readahead_control *,
-		unsigned long nr_to_read, unsigned long lookahead_count);
-void page_cache_sync_ra(struct readahead_control *, unsigned long req_count);
-void page_cache_async_ra(struct readahead_control *, struct page *,
-		unsigned long req_count);
-void readahead_expand(struct readahead_control *ractl,
-		      loff_t new_start, size_t new_len);
-
-/**
- * page_cache_sync_readahead - generic file readahead
- * @mapping: address_space which holds the pagecache and I/O vectors
- * @ra: file_ra_state which holds the readahead state
- * @file: Used by the filesystem for authentication.
- * @index: Index of first page to be read.
- * @req_count: Total number of pages being read by the caller.
- *
- * page_cache_sync_readahead() should be called when a cache miss happened:
- * it will submit the read.  The readahead logic may decide to piggyback more
- * pages onto the read request if access patterns suggest it will improve
- * performance.
- */
-static inline
-void page_cache_sync_readahead(struct address_space *mapping,
-		struct file_ra_state *ra, struct file *file, pgoff_t index,
-		unsigned long req_count)
-{
-	DEFINE_READAHEAD(ractl, file, ra, mapping, index);
-	page_cache_sync_ra(&ractl, req_count);
-}
-
-/**
- * page_cache_async_readahead - file readahead for marked pages
- * @mapping: address_space which holds the pagecache and I/O vectors
- * @ra: file_ra_state which holds the readahead state
- * @file: Used by the filesystem for authentication.
- * @page: The page at @index which triggered the readahead call.
- * @index: Index of first page to be read.
- * @req_count: Total number of pages being read by the caller.
- *
- * page_cache_async_readahead() should be called when a page is used which
- * is marked as PageReadahead; this is a marker to suggest that the application
- * has used up enough of the readahead window that we should start pulling in
- * more pages.
- */
-static inline
-void page_cache_async_readahead(struct address_space *mapping,
-		struct file_ra_state *ra, struct file *file,
-		struct page *page, pgoff_t index, unsigned long req_count)
-{
-	DEFINE_READAHEAD(ractl, file, ra, mapping, index);
-	page_cache_async_ra(&ractl, page, req_count);
-}
-
-/**
- * readahead_page - Get the next page to read.
- * @rac: The current readahead request.
- *
- * Context: The page is locked and has an elevated refcount.  The caller
- * should decreases the refcount once the page has been submitted for I/O
- * and unlock the page once all I/O to that page has completed.
- * Return: A pointer to the next page, or %NULL if we are done.
- */
-static inline struct page *readahead_page(struct readahead_control *rac)
-{
-	struct page *page;
-
-	BUG_ON(rac->_batch_count > rac->_nr_pages);
-	rac->_nr_pages -= rac->_batch_count;
-	rac->_index += rac->_batch_count;
-
-	if (!rac->_nr_pages) {
-		rac->_batch_count = 0;
-		return NULL;
-	}
-
-	rcu_read_lock();
-	page = radix_tree_lookup(&rac->mapping->i_pages, rac->_index);
-	rcu_read_unlock();
-	VM_BUG_ON_PAGE(!PageLocked(page), page);
-	rac->_batch_count = hpage_nr_pages(page);
-
-	return page;
-}
-
-/**
- * readahead_pos - The byte offset into the file of this readahead request.
- * @rac: The readahead request.
- */
-static inline loff_t readahead_pos(struct readahead_control *rac)
-{
-	return (loff_t)rac->_index * PAGE_SIZE;
-}
-
-/**
- * readahead_length - The number of bytes in this readahead request.
- * @rac: The readahead request.
- */
-static inline loff_t readahead_length(struct readahead_control *rac)
-{
-	return (loff_t)rac->_nr_pages * PAGE_SIZE;
-}
-
-/**
- * readahead_index - The index of the first page in this readahead request.
- * @rac: The readahead request.
- */
-static inline pgoff_t readahead_index(struct readahead_control *rac)
-{
-	return rac->_index;
-}
-
-/**
- * readahead_count - The number of pages in this readahead request.
- * @rac: The readahead request.
- */
-static inline unsigned int readahead_count(struct readahead_control *rac)
-{
-	return rac->_nr_pages;
 }
 
 static inline unsigned long dir_pages(struct inode *inode)
