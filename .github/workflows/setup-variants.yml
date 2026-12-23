@@ -110,15 +110,19 @@ jobs:
           git config user.name "razer-bot"
           git config user.email "razer-bot@users.noreply.github.com"
           git checkout -B "${{ matrix.branch }}"
-          git rm -r -q -f --ignore-unmatch KernelSU .gitmodules
-          rm -rf KernelSU .gitmodules
+          git rm -r -q -f --ignore-unmatch KernelSU || true
+          rm -rf KernelSU .git/modules/KernelSU .gitmodules
           rsync -a --delete \
             --exclude '/.git' --exclude '/.github' --exclude '/razer-scripts' --exclude '/README.md' \
-            --exclude '/KernelSU' \
+            --exclude '/KernelSU' --exclude '/.gitmodules' \
             "$RUNNER_TEMP/work/" ./
-          git submodule add https://github.com/Baka-SU/BakaSU KernelSU
+          printf '[submodule "KernelSU"]\n\tpath = KernelSU\n\turl = https://github.com/Baka-SU/BakaSU\n' > .gitmodules
+          git clone https://github.com/Baka-SU/BakaSU KernelSU
           git -C KernelSU checkout "${{ inputs.bakasu_commit }}"
           git add -A
+          git add .gitmodules KernelSU
+          cat .gitmodules
+          git ls-files --stage KernelSU
           git commit -q -m "feat(${{ matrix.branch }}): ${{ matrix.upstream_branch }} base + BakaSU (${{ inputs.bakasu_commit }}) + SUSFS v2.4.0 + kallsyms hide"
           git push -f origin "HEAD:${{ matrix.branch }}"
 
