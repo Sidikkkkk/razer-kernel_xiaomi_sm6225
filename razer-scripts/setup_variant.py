@@ -407,6 +407,38 @@ def ensure_jump_label_in_cmdline():
         log(f"ensured <linux/jump_label.h> in {f}")
 
 
+def fix_namespace_vfs_create_mount():
+    f = "fs/namespace.c"
+    if "susfs_alloc_non_unshare_ksu_vfsmnt(fc->source" in read(f):
+        log(f"{f} vfs_create_mount SUS_MOUNT hook already present")
+        return
+    must_sub(
+        f,
+        r"(struct vfsmount \*vfs_create_mount\(struct fs_context \*fc\)\n"
+        r"\{.*?\n)(\tmnt = alloc_vfsmnt\(fc->source \?: \"none\"\);\n)"
+        r"(\tif \(!mnt\)\n\t\treturn ERR_PTR\(-ENOMEM\);\n)",
+        r"\1"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+        "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n"
+        "\t\tif (susfs_is_current_ksu_domain()) {\n"
+        "\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(fc->source ?: \"none\");\n"
+        "\t\t\tgoto bypass_orig_flow;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n"
+        r"\2\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+        "bypass_orig_flow:\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+        r"\3",
+        flags=re.S,
+    )
+    rej = ROOT / "fs/namespace.c.rej"
+    if rej.exists():
+        rej.unlink()
+    log(f"applied vfs_create_mount SUS_MOUNT hook in {f}")
+
+
 def fix_task_mmu_pagemap():
     f = "fs/proc/task_mmu.c"
     if "goto bypass_orig_flow;\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\t\tret = walk_page_range(" in read(f):
@@ -414,11 +446,11 @@ def fix_task_mmu_pagemap():
         return
     must_sub(
         f,
-        r"(\t\tret = down_read_killable\(&mm->mmap_sem\);\n"
+        r"(\t\tret = (?:down_read_killable\(&mm->mmap_sem\)|mmap_read_lock_killable\(mm\));\n"
         r"\t\tif \(ret\)\n"
         r"\t\t\tgoto out_free;\n)"
         r"(\t\tret = walk_page_range\(mm, start_vaddr, end, &pagemap_ops, &pm\);\n)"
-        r"(\t\tup_read\(&mm->mmap_sem\);\n)",
+        r"(\t\t(?:up_read\(&mm->mmap_sem\)|mmap_read_unlock\(mm\));\n)",
         r"\1"
         "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
         "\t\tvma = find_vma(mm, start_vaddr);\n"
@@ -522,6 +554,7 @@ def main():
     hook_reboot()
     hook_sys()
     ensure_jump_label_in_cmdline()
+    fix_namespace_vfs_create_mount()
     fix_task_mmu_pagemap()
     patch_kallsyms_prefix_hide()
     patch_configs()
