@@ -33,7 +33,7 @@ jobs:
             upstream_branch: rystx-re-port-myui
             localversion: -razer-myui
           - branch: miui
-            upstream_branch: rystx-re-miui-port-2
+            upstream_branch: rystx-re-miui-fix
             localversion: -razer-miui
     steps:
       - name: Filter selected variant
