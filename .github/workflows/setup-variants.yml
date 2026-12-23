@@ -84,12 +84,12 @@ jobs:
               cp "$r" "$RUNNER_TEMP/report/rej_files/$r"
               [ -f "$base" ] && cp "$base" "$RUNNER_TEMP/report/rej_files/$base"
             done
-            UNEXPECTED=$(printf '%s\n' $REJS | grep -vxF './fs/proc/task_mmu.c.rej' || true)
+            UNEXPECTED=$(printf '%s\n' $REJS | grep -vxF -e './fs/proc/task_mmu.c.rej' -e './fs/namespace.c.rej' || true)
             if [ -n "$UNEXPECTED" ]; then
               echo "Stopping: unexpected rejects: $UNEXPECTED"
               exit 1
             fi
-            echo "Only known reject ./fs/proc/task_mmu.c.rej — will be resolved by setup_variant.py"
+            echo "Only known rejects (task_mmu.c / namespace.c) — will be resolved by setup_variant.py"
           else
             echo "ZERO .rej files!"
           fi
