@@ -8,6 +8,7 @@ struct mm_walk;
 
 /**
  * mm_walk_ops - callbacks for walk_page_range
+ * @p4d_entry:		if set, called for each non-empty P4D (1st-level) entry
  * @pud_entry:		if set, called for each non-empty PUD (2nd-level) entry
  *			this handler should only handle pud_trans_huge() puds.
  *			the pmd_entry or pte_entry callbacks will be used for

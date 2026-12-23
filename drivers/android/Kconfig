@@ -54,17 +54,6 @@ config ANDROID_BINDER_IPC_SELFTEST
 	  exhaustively with combinations of various buffer sizes and
 	  alignments.
 
-config ANDROID_DEBUG_SYMBOLS
-	bool "Android Debug Symbols"
-	help
-	  Enables export of debug symbols that are useful for offline debugging
-	  of a kernel. These symbols would be used in vendor modules to find
-	  addresses of the core kernel symbols for vendor extensions.
-
-	  This driver is statically compiled into kernel and maintains all the
-	  required symbol addresses for vendor modules and provides necessary
-	  interface vendor modules.
-
 config ANDROID_VENDOR_HOOKS
 	bool "Android Vendor Hooks"
 	depends on TRACEPOINTS
@@ -74,21 +63,15 @@ config ANDROID_VENDOR_HOOKS
 	  Allow vendor modules to attach to tracepoint "hooks" defined via
 	  DECLARE_HOOK or DECLARE_RESTRICTED_HOOK.
 
-config ANDROID_KABI_RESERVE
-	bool "Android KABI reserve padding"
-	default y
-	help
-	  This option enables the padding that the Android GKI kernel adds
-	  to many different kernel structures to support an in-kernel stable ABI
-	  over the lifespan of support for the kernel.
+config ANDROID_BINDER_LOGS
+        bool "Android Binder Logging"
+        depends on ANDROID_BINDERFS
+        help
+          Enables binder_logs directory in binderfs and debug_mask for dmesg
+          logging. Needed for DEBUG_FS.
+          This option impacts performance.
 
-	  Only disable this option if you have a system that needs the Android
-	  kernel drivers, but is NOT an Android GKI kernel image. If disabled
-	  it has the possibility to make the kernel static and runtime image
-	  slightly smaller but will NOT be supported by the Google Android
-	  kernel team.
-
-	  If even slightly unsure, say Y.
+          Say N on production builds.
 
 config ANDROID_SIMPLE_LMK
 	bool "Simple Android Low Memory Killer"
@@ -98,8 +81,8 @@ config ANDROID_SIMPLE_LMK
 	  small and simple. Processes are killed according to the priorities
 	  that Android gives them, so that the least important processes are
 	  always killed first. Processes are killed until memory deficits are
-	  satisfied, as observed from direct reclaim and kswapd reclaim
-	  struggling to free up pages, via VM pressure notifications.
+	  satisfied when direct reclaim or kswapd repeatedly struggle to free
+	  up pages.
 
 if ANDROID_SIMPLE_LMK
 
@@ -121,17 +104,22 @@ config ANDROID_SIMPLE_LMK_TIMEOUT_MSEC
 	  needed. After the specified timeout elapses, Simple LMK will stop
 	  waiting and make itself available to kill more processes.
 
-endif
-
-config ANDROID_BINDER_LOGS
-	bool "Android Binder Logging"
-	depends on ANDROID_BINDERFS
+config ANDROID_SIMPLE_LMK_COOLDOWN_MSEC
+	int "Cooldown between reclaim passes in milliseconds"
+	range 0 5000
+	default 1500
 	help
-	  Enables binder_logs directory in binderfs and debug_mask for dmesg
-	  logging. Needed for DEBUG_FS.
-	  This option impacts performance.
+	  Minimum quiet period after a reclaim pass before another
+	  order-0 pass may kill again. Transient bursts (e.g. camera)
+	  re-latch the shrink_node trigger while victims are still
+	  dying, so without spacing each pass walks further down the
+	  adj ladder to the foreground app.
+	  The first kill is never delayed; only back-to-back passes
+	  are coalesced. Critically low memory, high-order
+	  allocations and sustained pressure bypass the cooldown, so
+	  a true OOM still kills immediately. 0 disables coalescing.
 
-	  Say N on production builds.
+endif
 
 endif # if ANDROID
 

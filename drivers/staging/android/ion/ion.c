@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (C) 2011 Google, Inc.
- * Copyright (c) 2011-2020, The Linux Foundation. All rights reserved.
- * Copyright (C) 2019-2020 Sultan Alsawaf <sultan@kerneltoast.com>.
+ * Copyright (c) 2011-2018, The Linux Foundation. All rights reserved.
+ * Copyright (C) 2019-2021 Sultan Alsawaf <sultan@kerneltoast.com>.
  */
 
 #include <linux/miscdevice.h>
@@ -386,12 +386,6 @@ static int ion_dma_buf_cpu_access_partial(struct dma_buf *dmabuf,
 	struct ion_dma_buf_attachment *a;
 	int ret = 0;
 
-	if (!hlos_accessible_buffer(buffer))
-		return -EPERM;
-
-	if (!(buffer->flags & ION_FLAG_CACHED))
-		return 0;
-
 	for (a = buffer->attachments; a; a = a->next) {
 		if (!a->dma_mapped)
 			continue;
@@ -513,9 +507,10 @@ void ion_add_heap(struct ion_device *idev, struct ion_heap *heap)
 	struct ion_heap_data *hdata = &idev->heap_data[idev->heap_count];
 
 	if (heap->flags & ION_HEAP_FLAG_DEFER_FREE) {
-		heap->wq = alloc_workqueue("%s", WQ_UNBOUND | WQ_MEM_RECLAIM |
-					   WQ_CPU_INTENSIVE, 1, heap->name);
+		heap->wq = alloc_workqueue("%s", WQ_UNBOUND | WQ_MEM_RECLAIM, 0,
+					   heap->name);
 		BUG_ON(!heap->wq);
+		workqueue_set_max_active(heap->wq, 1);
 	}
 
 	if (heap->ops->shrink)

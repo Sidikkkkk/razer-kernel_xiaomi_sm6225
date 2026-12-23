@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
  * Copyright (C) 2019-2020 Sultan Alsawaf <sultan@kerneltoast.com>.
@@ -152,12 +152,12 @@ void msm_dma_buf_freed(struct msm_iommu_data *data)
 		list_for_each_entry_safe(map, tmp, &data->map_list, data_node) {
 			struct device *dev = map->dev;
 
-			if (!mutex_trylock(&dev->iommu_map_lock)) {
+		if (!mutex_trylock(&dev->iommu_map_lock)) {
 				retry = 1;
 				break;
 			}
 
-			msm_iommu_map_free(map);
+		msm_iommu_map_free(map);
 			mutex_unlock(&dev->iommu_map_lock);
 		}
 		mutex_unlock(&data->lock);

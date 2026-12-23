@@ -19,6 +19,7 @@
  */
 
 #include <linux/extable.h>
+#include <linux/kfence.h>
 #include <linux/signal.h>
 #include <linux/mm.h>
 #include <linux/hardirq.h>
@@ -42,9 +43,10 @@
 #include <asm/kasan.h>
 #include <asm/sysreg.h>
 #include <asm/system_misc.h>
-#include <asm/pgtable.h>
+#include <linux/pgtable.h>
 #include <asm/tlbflush.h>
 #include <asm/traps.h>
+#include <soc/qcom/scm.h>
 
 #include <acpi/ghes.h>
 
@@ -304,6 +306,9 @@ static void __do_kernel_fault(unsigned long addr, unsigned int esr,
 	} else if (addr < PAGE_SIZE) {
 		msg = "NULL pointer dereference";
 	} else {
+		if (kfence_handle_page_fault(addr, esr & ESR_ELx_WNR, regs))
+			return;
+
 		msg = "paging request";
 	}
 
@@ -443,10 +448,6 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 	vm_fault_t fault, major = 0;
 	unsigned long vm_flags = VM_READ | VM_WRITE | VM_EXEC;
 	unsigned int mm_flags = FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE;
-	bool was_major = false;
-	ktime_t event_ts;
-
-	mm_event_start(&event_ts);
 
 	if (notify_page_fault(regs, esr))
 		return 0;
@@ -493,11 +494,11 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 	 * validly references user space from well defined areas of the code,
 	 * we can bug out early if this is from code which shouldn't.
 	 */
-	if (!down_read_trylock(&mm->mmap_sem)) {
+	if (!mmap_read_trylock(mm)) {
 		if (!user_mode(regs) && !search_exception_tables(regs->pc))
 			goto no_context;
 retry:
-		down_read(&mm->mmap_sem);
+		mmap_read_lock(mm);
 	} else {
 		/*
 		 * The above down_read_trylock() might have succeeded in which
@@ -526,7 +527,7 @@ retry:
 			goto retry;
 		}
 	}
-	up_read(&mm->mmap_sem);
+	mmap_read_unlock(mm);
 
 	/*
 	 * Handle the "normal" (no error) case first.
@@ -540,7 +541,6 @@ retry:
 		 * that point.
 		 */
 		if (major) {
-			was_major = true;
 			tsk->maj_flt++;
 			perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS_MAJ, 1, regs,
 				      addr);
@@ -548,15 +548,6 @@ retry:
 			tsk->min_flt++;
 			perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS_MIN, 1, regs,
 				      addr);
-		}
-
-		if (was_major) {
-			if (fault & VM_FAULT_SWAP)
-				mm_event_end(MM_SWP_FAULT, event_ts);
-			else
-				mm_event_end(MM_MAJ_FAULT, event_ts);
-		} else {
-			mm_event_end(MM_MIN_FAULT, event_ts);
 		}
 
 		return 0;
@@ -617,24 +608,21 @@ no_context:
 	return 0;
 }
 
-int __weak do_tlb_conf_fault(unsigned long addr,
-			     unsigned int esr,
-			     struct pt_regs *regs)
+static int do_tlb_conf_fault(unsigned long addr,
+				unsigned int esr,
+				struct pt_regs *regs)
 {
-	return 1; /* do_bad default */
-}
+#define SCM_TLB_CONFLICT_CMD	0x1F
+	struct scm_desc desc = {
+		.args[0] = addr,
+		.arginfo = SCM_ARGS(1),
+	};
 
-int (*do_tlb_conf_fault_cb)(unsigned long addr,
-			    unsigned int esr,
-			    struct pt_regs *regs)
-	= do_tlb_conf_fault; /* initialization saves us a branch */
-EXPORT_SYMBOL_GPL(do_tlb_conf_fault_cb);
+	if (scm_call2_atomic(SCM_SIP_FNID(SCM_SVC_MP, SCM_TLB_CONFLICT_CMD),
+						&desc))
+		return 1;
 
-static int _do_tlb_conf_fault(unsigned long addr,
-			      unsigned int esr,
-			      struct pt_regs *regs)
-{
-	return (*do_tlb_conf_fault_cb)(addr, esr, regs);
+	return 0;
 }
 
 static int __kprobes do_translation_fault(unsigned long addr,
@@ -744,7 +732,7 @@ static const struct fault_info fault_info[] = {
 	{ do_bad,		SIGKILL, SI_KERNEL,	"unknown 45"			},
 	{ do_bad,		SIGKILL, SI_KERNEL,	"unknown 46"			},
 	{ do_bad,		SIGKILL, SI_KERNEL,	"unknown 47"			},
-	{ _do_tlb_conf_fault,	SIGKILL, SI_KERNEL,	"TLB conflict abort"		},
+	{ do_tlb_conf_fault,	SIGKILL, SI_KERNEL,	"TLB conflict abort"		},
 	{ do_bad,		SIGKILL, SI_KERNEL,	"Unsupported atomic hardware update fault"	},
 	{ do_bad,		SIGKILL, SI_KERNEL,	"unknown 50"			},
 	{ do_bad,		SIGKILL, SI_KERNEL,	"unknown 51"			},

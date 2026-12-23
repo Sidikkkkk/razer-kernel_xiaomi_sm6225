@@ -40,21 +40,10 @@
 #include <linux/hashtable.h>
 #include <linux/mount.h>
 #include <linux/dcache.h>
+#include <linux/pseudo_fs.h>
 
 #include <uapi/linux/dma-buf.h>
 #include <uapi/linux/magic.h>
-
-static struct kmem_cache *kmem_attach_pool;
-static struct kmem_cache *kmem_dma_buf_pool;
-
-void __init init_dma_buf_kmem_pool(void)
-{
-	kmem_attach_pool = KMEM_CACHE(dma_buf_attachment, SLAB_HWCACHE_ALIGN | SLAB_PANIC);
-	kmem_dma_buf_pool = kmem_cache_create("dma_buf",
-		(sizeof(struct dma_buf) + sizeof(struct reservation_object)),
-		(sizeof(struct dma_buf) + sizeof(struct reservation_object)),
-		SLAB_HWCACHE_ALIGN | SLAB_PANIC, NULL);
-}
 
 static inline int is_dma_buf_file(struct file *);
 
@@ -82,10 +71,7 @@ static void dmabuf_dent_put(struct dma_buf *dmabuf)
 {
 	if (atomic_dec_and_test(&dmabuf->dent_count)) {
 		kfree(dmabuf->name);
-		if (dmabuf->from_kmem)
-			kmem_cache_free(kmem_dma_buf_pool, dmabuf);
-		else
-			kfree(dmabuf);
+		kfree(dmabuf);
 	}
 }
 
@@ -176,16 +162,20 @@ static const struct dentry_operations dma_buf_dentry_ops = {
 
 static struct vfsmount *dma_buf_mnt;
 
-static struct dentry *dma_buf_fs_mount(struct file_system_type *fs_type,
-		int flags, const char *name, void *data)
+static int dma_buf_fs_init_context(struct fs_context *fc)
 {
-	return mount_pseudo(fs_type, "dmabuf:", NULL, &dma_buf_dentry_ops,
-			DMA_BUF_MAGIC);
+	struct pseudo_fs_context *ctx;
+
+	ctx = init_pseudo(fc, DMA_BUF_MAGIC);
+		if (!ctx)
+			return -ENOMEM;
+	ctx->dops = &dma_buf_dentry_ops;
+	return 0;
 }
 
 static struct file_system_type dma_buf_fs_type = {
 	.name = "dmabuf",
-	.mount = dma_buf_fs_mount,
+	.init_fs_context = dma_buf_fs_init_context,
 	.kill_sb = kill_anon_super,
 };
 
@@ -500,32 +490,13 @@ static void dma_buf_show_fdinfo(struct seq_file *m, struct file *file)
 	spin_unlock(&dmabuf->name_lock);
 }
 
-#ifdef CONFIG_COMPAT
-static long dma_buf_ioctl_compat(struct file *file, unsigned int cmd,
-				 unsigned long arg)
-{
-	switch (_IOC_NR(cmd)) {
-	case _IOC_NR(DMA_BUF_SET_NAME):
-		/* Fix up pointer size*/
-		if (_IOC_SIZE(cmd) == sizeof(compat_uptr_t)) {
-			cmd &= ~IOCSIZE_MASK;
-			cmd |= sizeof(void *) << IOCSIZE_SHIFT;
-		}
-		break;
-	}
-	return dma_buf_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
-}
-#endif
-
 static const struct file_operations dma_buf_fops = {
 	.release = dma_buf_file_release,
 	.mmap = dma_buf_mmap_internal,
 	.llseek = dma_buf_llseek,
 	.poll = dma_buf_poll,
 	.unlocked_ioctl = dma_buf_ioctl,
-#ifdef CONFIG_COMPAT
-	.compat_ioctl = dma_buf_ioctl_compat,
-#endif
+	.compat_ioctl	= compat_ptr_ioctl,
 	.show_fdinfo = dma_buf_show_fdinfo,
 };
 
@@ -618,7 +589,6 @@ struct dma_buf *dma_buf_export(const struct dma_buf_export_info *exp_info)
 	struct file *file;
 	size_t alloc_size = sizeof(struct dma_buf);
 	int ret;
-	bool from_kmem;
 
 	if (!exp_info->resv)
 		alloc_size += sizeof(struct reservation_object);
@@ -640,16 +610,7 @@ struct dma_buf *dma_buf_export(const struct dma_buf_export_info *exp_info)
 		return ERR_PTR(-ENOENT);
 
 
-	from_kmem = (alloc_size ==
-		     (sizeof(struct dma_buf) + sizeof(struct reservation_object)));
-
-	if (from_kmem) {
-		dmabuf = kmem_cache_zalloc(kmem_dma_buf_pool, GFP_KERNEL);
-		dmabuf->from_kmem = true;
-	} else {
-		dmabuf = kzalloc(alloc_size, GFP_KERNEL);
-	}
-
+	dmabuf = kzalloc(alloc_size, GFP_KERNEL);
 	if (!dmabuf) {
 		ret = -ENOMEM;
 		goto err_module;
@@ -697,10 +658,7 @@ struct dma_buf *dma_buf_export(const struct dma_buf_export_info *exp_info)
 	return dmabuf;
 
 err_dmabuf:
-	if (from_kmem)
-		kmem_cache_free(kmem_dma_buf_pool, dmabuf);
-	else
-		kfree(dmabuf);
+	kfree(dmabuf);
 err_module:
 	module_put(exp_info->owner);
 	return ERR_PTR(ret);
@@ -805,8 +763,8 @@ struct dma_buf_attachment *dma_buf_attach(struct dma_buf *dmabuf,
 	if (WARN_ON(!dmabuf || !dev))
 		return ERR_PTR(-EINVAL);
 
-	attach = kmem_cache_zalloc(kmem_attach_pool, GFP_KERNEL);
-	if (attach == NULL)
+	attach = kzalloc(sizeof(*attach), GFP_KERNEL);
+	if (!attach)
 		return ERR_PTR(-ENOMEM);
 
 	attach->dev = dev;
@@ -825,7 +783,7 @@ struct dma_buf_attachment *dma_buf_attach(struct dma_buf *dmabuf,
 	return attach;
 
 err_attach:
-	kmem_cache_free(kmem_attach_pool, attach);
+	kfree(attach);
 	mutex_unlock(&dmabuf->lock);
 	return ERR_PTR(ret);
 }
@@ -850,7 +808,7 @@ void dma_buf_detach(struct dma_buf *dmabuf, struct dma_buf_attachment *attach)
 		dmabuf->ops->detach(dmabuf, attach);
 
 	mutex_unlock(&dmabuf->lock);
-	kmem_cache_free(kmem_attach_pool, attach);
+	kfree(attach);
 }
 EXPORT_SYMBOL_GPL(dma_buf_detach);
 

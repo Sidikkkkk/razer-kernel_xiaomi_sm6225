@@ -154,6 +154,7 @@ struct dsi_panel_reset_config {
 	u32 count;
 
 	int reset_gpio;
+	bool fts_reset_seq;
 	int disp_en_gpio;
 	int lcm_enp_gpio;
 	int lcm_enn_gpio;
@@ -181,9 +182,11 @@ struct drm_panel_esd_config {
 	u8 *return_buf;
 	u8 *status_buf;
 	u32 groups;
+#ifdef CONFIG_TARGET_PROJECT_K7T
 	int esd_err_irq_gpio;
 	int esd_err_irq;
 	int esd_err_irq_flags;
+#endif
 };
 
 struct dsi_panel {

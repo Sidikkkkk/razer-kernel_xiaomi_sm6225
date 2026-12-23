@@ -12,6 +12,7 @@ obj-y     = fork.o exec_domain.o panic.o \
 	    notifier.o ksysfs.o cred.o reboot.o \
 	    async.o range.o smpboot.o ucount.o
 
+obj-$(CONFIG_USERMODE_DRIVER) += usermode_driver.o
 obj-$(CONFIG_MODULES) += kmod.o
 obj-$(CONFIG_MULTIUSER) += groups.o
 
@@ -128,10 +129,8 @@ obj-$(CONFIG_RSEQ) += rseq.o
 $(obj)/configs.o: $(obj)/config_data.h
 
 targets += config_data.gz
-ifdef CONFIG_TARGET_PROJECT_K7T
+ifdef CONFIG_TARGET_PROJECT_C3Q
 $(obj)/config_data.gz: arch/arm64/configs/stock_defconfig FORCE
-else ifeq ($(CONFIG_TARGET_PROJECT_C3Q),y)
-$(obj)/config_data.gz: arch/arm64/configs/fog-stock_defconfig FORCE
 else
 $(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE
 endif

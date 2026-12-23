@@ -30,6 +30,16 @@ suspend_state_t pm_suspend_target_state;
 #define pm_suspend_target_state	(PM_SUSPEND_ON)
 #endif
 
+#ifdef CONFIG_BOEFFLA_WL_BLOCKER
+#include "boeffla_wl_blocker.h"
+
+char list_wl_search[LENGTH_LIST_WL_SEARCH];
+bool wl_blocker_active;
+bool wl_blocker_debug;
+
+static void wakeup_source_deactivate(struct wakeup_source *ws);
+#endif
+
 /*
  * If set, the suspend/hibernate code will abort transitions to a sleep state
  * if wakeup events are registered during or immediately before the transition.
@@ -557,6 +567,42 @@ static void wakeup_source_activate(struct wakeup_source *ws)
 	trace_wakeup_source_activate(ws->name, cec);
 }
 
+#ifdef CONFIG_BOEFFLA_WL_BLOCKER
+static bool check_for_block(struct wakeup_source *ws)
+{
+	char wakelock_name[54];
+	size_t length;
+
+	if (!ws || !ws->name)
+		return false;
+
+	if (wl_blocker_debug)
+		pr_info("Boeffla WL blocker: %s requested\n", ws->name);
+
+	if (!wl_blocker_active)
+		return false;
+
+	length = strlen(ws->name);
+	if (length > 50 || length < 1)
+		return false;
+
+	scnprintf(wakelock_name, sizeof(wakelock_name), ";%s;", ws->name);
+	if (!strstr(list_wl_search, wakelock_name))
+		return false;
+
+	if (wl_blocker_debug)
+		pr_info("Boeffla WL blocker: %s blocked\n", ws->name);
+
+	if (ws->active) {
+		wakeup_source_deactivate(ws);
+		if (wl_blocker_debug)
+			pr_info("Boeffla WL blocker: %s killed\n", ws->name);
+	}
+
+	return true;
+}
+#endif
+
 /**
  * wakeup_source_report_event - Report wakeup event using the given source.
  * @ws: Wakeup source to report the event for.
@@ -564,16 +610,22 @@ static void wakeup_source_activate(struct wakeup_source *ws)
  */
 static void wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 {
-	ws->event_count++;
-	/* This is racy, but the counter is approximate anyway. */
-	if (events_check_enabled)
-		ws->wakeup_count++;
+#ifdef CONFIG_BOEFFLA_WL_BLOCKER
+	if (!check_for_block(ws)) {
+#endif
+		ws->event_count++;
+		/* This is racy, but the counter is approximate anyway. */
+		if (events_check_enabled)
+			ws->wakeup_count++;
 
-	if (!ws->active)
-		wakeup_source_activate(ws);
+		if (!ws->active)
+			wakeup_source_activate(ws);
 
-	if (hard)
-		pm_system_wakeup();
+		if (hard)
+			pm_system_wakeup();
+#ifdef CONFIG_BOEFFLA_WL_BLOCKER
+	}
+#endif
 }
 
 /**
