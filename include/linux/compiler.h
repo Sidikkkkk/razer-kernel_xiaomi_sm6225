@@ -280,6 +280,10 @@ do {							\
 	*(volatile typeof(x) *)&(x) = (val);		\
 } while (0)
 
+#ifndef data_race
+#define data_race(expr) ({ expr; })
+#endif
+
 #ifdef CONFIG_KASAN
 /*
  * We can't declare function 'inline' because __no_sanitize_address conflicts
