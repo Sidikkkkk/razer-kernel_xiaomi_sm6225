@@ -1,11 +1,14 @@
-name: Build razer kernel (BakaSU + SUSFS v2.4.0)
+name: Build razer kernel MYUI5-A13 (BakaSU + SUSFS v2.4.0)
 
 on:
+  push:
+    branches:
+      - myui5-a13
   workflow_dispatch:
     inputs:
       ref:
         description: "Branch/ref to build"
-        default: "bakasu-susfs-v240"
+        default: "myui5-a13"
       release:
         description: "Publish a GitHub release"
         type: boolean
@@ -25,7 +28,7 @@ jobs:
       - name: Checkout repo + BakaSU submodule (full history)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref_name }}
           fetch-depth: 0
           submodules: recursive
 
@@ -64,13 +67,20 @@ jobs:
             CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y \
             CONFIG_KSU_MULTI_MANAGER_SUPPORT=y \
             CONFIG_KALLSYMS_ALL=y \
-            'CONFIG_LOCALVERSION="-razer"'; do
+            'CONFIG_LOCALVERSION="-razer-myui5"'; do
             grep -qxF "$cfg" out/.config || { echo "Missing $cfg"; grep -E "^#? ?${cfg%%=*}" out/.config || true; exit 1; }
           done
           # Ensure no manual/tracepoint hook accidentally selected
           grep -qE '^CONFIG_KSU_MANUAL_HOOK=y|^CONFIG_KSU_TRACEPOINT_HOOK=y' out/.config && { echo "ERROR: wrong hook mode"; exit 1; } || true
           echo "=== Verifying non-KSU configs remain untouched from rystx-default ==="
-          grep -E '^(# )?CONFIG_(PSI|MEMCG|BLK_WBT|LRU_GEN|ZRAM)' out/.config || true
+          for mcfg in             CONFIG_FAIR_GROUP_SCHED=y             CONFIG_DEVFREQ_GOV_QCOM_BW_HWMON=y             CONFIG_QCOM_BIMC_BWMON=y             CONFIG_ZRAM_WRITEBACK=y             CONFIG_UCLAMP_TASK_GROUP=y; do
+            grep -qxF "$mcfg" out/.config || { echo "Missing MYUI5 cfg: $mcfg"; grep -E "^#? ?${mcfg%%=*}" out/.config || true; exit 1; }
+          done
+          if grep -qxF 'CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y' out/.config; then
+            echo "ERROR: CONFIG_INIT_ON_ALLOC_DEFAULT_ON should be disabled!"
+            exit 1
+          fi
+          grep -E '^(# )?CONFIG_(PSI|MEMCG|BLK_WBT|LRU_GEN|ZRAM|FAIR_GROUP_SCHED|INIT_ON_ALLOC)' out/.config || true
           echo "Config OK!"
 
       - name: Compile
@@ -94,7 +104,7 @@ jobs:
         id: package
         run: |
           STAMP="$(date -u +%Y%m%d-%H%M)"
-          ZIP="razer-fog-BakaSU-SUSFS-v2.4.0-${STAMP}.zip"
+          ZIP="razer-fog-MYUI5-A13-BakaSU-SUSFS-v2.4.0-${STAMP}.zip"
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3 "$RUNNER_TEMP/AnyKernel3"
           rm -rf "$RUNNER_TEMP/AnyKernel3/.git" "$RUNNER_TEMP/AnyKernel3/README.md"
@@ -105,7 +115,7 @@ jobs:
 
           ### AnyKernel setup
           properties() { '
-          kernel.string=razer kernel (Linux 4.19.325 | BakaSU + SUSFS v2.4.0)
+          kernel.string=razer kernel MYUI5-A13 (Linux 4.19.325 | BakaSU + SUSFS v2.4.0)
           do.devicecheck=1
           do.modules=0
           do.systemless=1
@@ -141,7 +151,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: razer-fog-bakasu-susfs-${{ github.run_number }}
+          name: razer-fog-myui5-a13-${{ github.run_number }}
           path: |
             razer-fog-*.zip
             razer-fog-*.sha256
@@ -154,7 +164,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="razer-fog-bakasu-susfs-${{ github.run_number }}"
+          TAG="razer-fog-myui5-a13-${{ github.run_number }}"
           gh release create "$TAG" razer-fog-*.zip razer-fog-*.sha256 \
-            --title "razer fog BakaSU + SUSFS v2.4.0 #${{ github.run_number }}" \
+            --title "razer fog MYUI5-A13 BakaSU + SUSFS v2.4.0 #${{ github.run_number }}" \
             --notes "razer kernel for Redmi 10C (fog/rain/wind) - Linux 4.19.325, BakaSU + SUSFS v2.4.0 (rystx-default base, no extra tuning)"
