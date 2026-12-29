@@ -236,6 +236,26 @@ Description:
 return:
 	n.a.
 *******************************************************/
+static void nvt_pm_qos_release(struct nvt_ts_data *data)
+{
+	if (atomic_xchg(&data->pm_qos_active, 0))
+		pm_qos_update_request(&data->pm_qos_req, PM_QOS_DEFAULT_VALUE);
+}
+
+static void nvt_pm_qos_work_func(struct work_struct *work)
+{
+	struct nvt_ts_data *data = container_of(to_delayed_work(work),
+			struct nvt_ts_data, pm_qos_work);
+	nvt_pm_qos_release(data);
+}
+
+static inline void nvt_pm_qos_touch_boost(struct nvt_ts_data *data)
+{
+	if (atomic_cmpxchg(&data->pm_qos_active, 0, 1) == 0)
+		pm_qos_update_request(&data->pm_qos_req, 100);
+	mod_delayed_work(system_highpri_wq, &data->pm_qos_work,
+			msecs_to_jiffies(120));
+}
 static void nvt_irq_enable(bool enable)
 {
 	struct irq_desc *desc;
@@ -310,6 +330,7 @@ int32_t CTP_SPI_READ(struct spi_device *client, uint8_t *buf, uint16_t len)
 		ret = spi_read_write(client, buf, len, NVTREAD);
 		if (ret == 0) break;
 		retries++;
+		udelay(50);
 	}
 
 	if (unlikely(retries == 5)) {
@@ -344,6 +365,7 @@ int32_t CTP_SPI_WRITE(struct spi_device *client, uint8_t *buf, uint16_t len)
 		ret = spi_read_write(client, buf, len, NVTWRITE);
 		if (ret == 0)	break;
 		retries++;
+		udelay(50);
 	}
 
 	if (unlikely(retries == 5)) {
@@ -1337,18 +1359,10 @@ static int32_t nvt_ts_point_data_checksum(uint8_t *buf, uint8_t length)
    }
    checksum = (~checksum + 1);
 
-   // Compare ckecksum and dump fail data
+   // Compare checksum without stalling IRQ thread on noisy panels
    if (checksum != buf[length]) {
-       NVT_ERR("i2c/spi packet checksum not match. (point_data[%d]=0x%02X, checksum=0x%02X)\n",
-               length, buf[length], checksum);
-
-       for (i = 0; i < 10; i++) {
-           NVT_LOG("%02X %02X %02X %02X %02X %02X\n",
-                   buf[1 + i*6], buf[2 + i*6], buf[3 + i*6], buf[4 + i*6], buf[5 + i*6], buf[6 + i*6]);
-       }
-
-       NVT_LOG("%02X %02X %02X %02X %02X\n", buf[61], buf[62], buf[63], buf[64], buf[65]);
-
+       pr_err_ratelimited("[%s] packet checksum mismatch (point_data[%d]=0x%02X, checksum=0x%02X)\n",
+               NVT_SPI_NAME, length, buf[length], checksum);
        return -1;
    }
 
@@ -1550,6 +1564,8 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 #endif
 
 	input_sync(ts->input_dev);
+	if (finger_cnt > 0)
+		nvt_pm_qos_touch_boost(ts);
 
 	if (ts->pen_support) {
 /*
@@ -1976,6 +1992,10 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		}
 	} /* if (ts->pen_support) */
 
+	atomic_set(&ts->pm_qos_active, 0);
+	INIT_DELAYED_WORK(&ts->pm_qos_work, nvt_pm_qos_work_func);
+	pm_qos_add_request(&ts->pm_qos_req, PM_QOS_CPU_DMA_LATENCY, PM_QOS_DEFAULT_VALUE);
+
 	//---set int-pin & request irq---
 	client->irq = gpio_to_irq(ts->irq_gpio);
 	if (client->irq) {
@@ -2097,6 +2117,9 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 //2019.12.06 longcheer taocheng add for charger mode
 #if NVT_USB_PLUGIN
 	g_touchscreen_usb_pulgin.event_callback = nvt_ts_usb_event_callback;
+	g_touchscreen_usb_pulgin.valid = true;
+	if (g_touchscreen_usb_pulgin.usb_plugged_in)
+		nvt_ts_usb_event_callback();
 #endif
 
 	return 0;
@@ -2144,6 +2167,9 @@ err_create_nvt_fwu_wq_failed:
 #endif
 	free_irq(client->irq, ts);
 err_int_request_failed:
+	cancel_delayed_work_sync(&ts->pm_qos_work);
+	nvt_pm_qos_release(ts);
+	pm_qos_remove_request(&ts->pm_qos_req);
 	if (ts->pen_support) {
 		input_unregister_device(ts->pen_input_dev);
 		ts->pen_input_dev = NULL;
@@ -2249,8 +2275,16 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 	device_init_wakeup(&ts->input_dev->dev, 0);
 #endif
 
+#if NVT_USB_PLUGIN
+	g_touchscreen_usb_pulgin.valid = false;
+	g_touchscreen_usb_pulgin.event_callback = NULL;
+	cancel_work_sync(&nvt_usb_plugin_work);
+#endif
 	nvt_irq_enable(false);
 	free_irq(client->irq, ts);
+	cancel_delayed_work_sync(&ts->pm_qos_work);
+	nvt_pm_qos_release(ts);
+	pm_qos_remove_request(&ts->pm_qos_req);
 
 	mutex_destroy(&ts->xbuf_lock);
 	mutex_destroy(&ts->lock);
@@ -2380,6 +2414,8 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	NVT_LOG("start\n");
 
 	bTouchIsAwake = 0;
+	cancel_delayed_work(&ts->pm_qos_work);
+	nvt_pm_qos_release(ts);
 
 #if WAKEUP_GESTURE
 	if (ts->is_gesture_mode) {
@@ -2715,11 +2751,15 @@ static int32_t __init nvt_driver_init(void)
 		if (strstr(saved_command_line,"c3q_35_02_0a") != NULL) {
 			touch_vendor_id = TP_VENDOR_BOE;
 			NVT_LOG("TP info: [Vendor]BOE [IC]nt36525b\n");
-		} else {
+		} else if (strstr(saved_command_line,"c3q_43_03_0b") != NULL) {
 			touch_vendor_id = TP_VENDOR_UNKNOW;
-			NVT_ERR("Unknow Touch\n");
 			ret = -ENODEV;
 			goto err_driver;
+		} else {
+			/* Unknown/aftermarket LCD string: probe NVT chip ID synchronously first */
+			touch_vendor_id = TP_VENDOR_BOE;
+			nvt_spi_driver.driver.probe_type = PROBE_FORCE_SYNCHRONOUS;
+			pr_info("[%s] Unknown panel cmdline, probing NVT IC fallback\n", NVT_SPI_NAME);
 		}
 	}
 
