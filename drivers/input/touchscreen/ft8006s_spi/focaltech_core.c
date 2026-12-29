@@ -456,6 +456,26 @@ static int fts_input_report_key(struct fts_ts_data *data, int index)
 }
 
 #if FTS_MT_PROTOCOL_B_EN
+static void fts_pm_qos_release(struct fts_ts_data *data)
+{
+    if (atomic_xchg(&data->pm_qos_active, 0))
+        pm_qos_update_request(&data->pm_qos_req, PM_QOS_DEFAULT_VALUE);
+}
+
+static void fts_pm_qos_work_func(struct work_struct *work)
+{
+    struct fts_ts_data *data = container_of(to_delayed_work(work),
+            struct fts_ts_data, pm_qos_work);
+    fts_pm_qos_release(data);
+}
+
+static inline void fts_pm_qos_touch_boost(struct fts_ts_data *data)
+{
+    if (atomic_cmpxchg(&data->pm_qos_active, 0, 1) == 0)
+        pm_qos_update_request(&data->pm_qos_req, 100);
+    mod_delayed_work(system_highpri_wq, &data->pm_qos_work,
+            msecs_to_jiffies(120));
+}
 static int fts_input_report_b(struct fts_ts_data *data)
 {
     int i = 0;
@@ -536,6 +556,8 @@ static int fts_input_report_b(struct fts_ts_data *data)
     }
 
     input_sync(data->input_dev);
+    if (touchs)
+        fts_pm_qos_touch_boost(data);
     return 0;
 }
 
@@ -1374,7 +1396,10 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
         }
     }
 
-    ts_data->ts_workqueue = create_singlethread_workqueue("fts_wq");
+    ts_data->ts_workqueue = alloc_ordered_workqueue("fts_wq", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+    atomic_set(&ts_data->pm_qos_active, 0);
+    INIT_DELAYED_WORK(&ts_data->pm_qos_work, fts_pm_qos_work_func);
+    pm_qos_add_request(&ts_data->pm_qos_req, PM_QOS_CPU_DMA_LATENCY, PM_QOS_DEFAULT_VALUE);
     if (!ts_data->ts_workqueue) {
         FTS_ERROR("create fts workqueue fail");
     }
@@ -1494,6 +1519,9 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	}
 #if LCT_TP_USB_PLUGIN
 	g_touchscreen_usb_pulgin.event_callback = fts_ts_usb_event_callback;
+	g_touchscreen_usb_pulgin.valid = true;
+	if (g_touchscreen_usb_pulgin.usb_plugged_in)
+		fts_ts_usb_event_callback();
 #endif
 
     FTS_FUNC_EXIT();
@@ -1520,6 +1548,9 @@ err_input_init:
     if (ts_data->ts_workqueue)
         destroy_workqueue(ts_data->ts_workqueue);
 err_bus_init:
+    cancel_delayed_work_sync(&ts_data->pm_qos_work);
+    fts_pm_qos_release(ts_data);
+    pm_qos_remove_request(&ts_data->pm_qos_req);
     kfree_safe(ts_data->bus_tx_buf);
     kfree_safe(ts_data->bus_rx_buf);
     kfree_safe(ts_data->pdata);
@@ -1548,7 +1579,15 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
     fts_gesture_exit(ts_data);
     fts_bus_exit(ts_data);
 
+#if LCT_TP_USB_PLUGIN
+    g_touchscreen_usb_pulgin.valid = false;
+    g_touchscreen_usb_pulgin.event_callback = NULL;
+    cancel_work_sync(&fts_usb_plugin_work);
+#endif
     free_irq(ts_data->irq, ts_data);
+    cancel_delayed_work_sync(&ts_data->pm_qos_work);
+    fts_pm_qos_release(ts_data);
+    pm_qos_remove_request(&ts_data->pm_qos_req);
     input_unregister_device(ts_data->input_dev);
 
     if (ts_data->ts_workqueue)
@@ -1620,6 +1659,8 @@ static int fts_ts_suspend(struct device *dev)
         gpio_direction_output(fts_data->pdata->reset_gpio, 0 );
     }
 
+    cancel_delayed_work(&ts_data->pm_qos_work);
+    fts_pm_qos_release(ts_data);
     fts_release_all_finger();
     ts_data->suspended = true;
     FTS_FUNC_EXIT();
@@ -1733,7 +1774,7 @@ static int fts_ts_probe(struct spi_device *spi)
     fts_data = ts_data;
     ts_data->spi = spi;
     ts_data->dev = &spi->dev;
-    ts_data->log_level = 1;
+    ts_data->log_level = 0;
 
     ts_data->bus_type = BUS_TYPE_SPI_V2;
     spi_set_drvdata(spi, ts_data);
@@ -1792,9 +1833,10 @@ static int __init fts_ts_init(void)
 	} else {
 		if (strnstr(saved_command_line, "c3q_43_03_0b", strlen(saved_command_line)) != NULL) {
 			FTS_INFO("TP info: [Vendor]xinli [IC]ft8006s");
-		} else {
-			FTS_ERROR("Unknown Touch");
+		} else if (strnstr(saved_command_line, "c3q_35_02_0a", strlen(saved_command_line)) != NULL) {
 			return -ENODEV;
+		} else {
+			FTS_INFO("Unknown panel cmdline, probing FTS IC fallback");
 		}
 	}
 
