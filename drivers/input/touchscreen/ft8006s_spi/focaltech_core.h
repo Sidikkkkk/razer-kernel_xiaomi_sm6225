@@ -61,6 +61,8 @@
 #include <linux/sched.h>
 #include <linux/kthread.h>
 #include <linux/dma-mapping.h>
+#include <linux/pm_qos.h>
+#include <linux/ratelimit.h>
 #include "focaltech_common.h"
 
 #ifdef CONFIG_PM
@@ -209,6 +211,9 @@ struct fts_ts_data {
 	struct mutex reg_lock;
 	struct device *fts_touch_dev;
   	struct class *fts_tp_class;
+    struct pm_qos_request pm_qos_req;
+    struct delayed_work pm_qos_work;
+    atomic_t pm_qos_active;
 };
 
 enum _FTS_BUS_TYPE {
