@@ -43,7 +43,7 @@
 /*****************************************************************************
 * Private constant and macro definitions using #define
 *****************************************************************************/
-#define ESDCHECK_WAIT_TIME              1000    /* ms */
+#define ESDCHECK_WAIT_TIME              2000    /* ms */
 #define LCD_ESD_PATCH                   0
 #define ESDCHECK_INTRCNT_MAX            2
 
@@ -139,7 +139,7 @@ static bool get_chip_id(struct fts_ts_data *ts_data)
     u8 reg_value = 0;
     u8 reg_addr = 0;
 
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 5; i++) {
         reg_addr = FTS_REG_CHIP_ID;
         ret = fts_read(&reg_addr, 1, &reg_value, 1);
         if (ret < 0) {
@@ -157,8 +157,8 @@ static bool get_chip_id(struct fts_ts_data *ts_data)
         msleep(10);
     }
 
-    /* if can't get correct data in 3 times, then need hardware reset */
-    if (i >= 3) {
+    /* if can't get correct data in 5 times, then need hardware reset */
+    if (i >= 5) {
         FTS_ERROR("read chip id 3 times fail, need execute TP reset");
         return true;
     }
@@ -198,7 +198,7 @@ static bool get_flow_cnt(struct fts_ts_data *ts_data)
     }
 
     /* Flow Work Cnt keep a value for 5 times, need execute TP reset */
-    if (fts_esdcheck_data.flow_work_hold_cnt >= 5) {
+    if (fts_esdcheck_data.flow_work_hold_cnt >= 6) {
         FTS_DEBUG("reg0x91 keep a value for 5 times, need execute TP reset");
         return true;
     }
@@ -212,6 +212,10 @@ static int esdcheck_algorithm(struct fts_ts_data *ts_data)
     u8      reg_value = 0;
     u8      reg_addr = 0;
     bool    hardware_reset = 0;
+
+    /* 0. skip ESD polling while fingers are actively touching to prevent stutter */
+    if (ts_data->touchs)
+        return 0;
 
     /* 1. esdcheck is interrupt, then return */
     if (fts_esdcheck_data.intr == 1) {
