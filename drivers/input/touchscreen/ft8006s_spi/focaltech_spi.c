@@ -39,7 +39,7 @@
 /*****************************************************************************
 * Private constant and macro definitions using #define
 *****************************************************************************/
-#define SPI_RETRY_NUMBER            3
+#define SPI_RETRY_NUMBER            5
 #define CS_HIGH_DELAY               150 /* unit: us */
 #define SPI_BUF_LENGTH              256
 
@@ -159,8 +159,8 @@ int fts_write(u8 *writebuf, u32 writelen)
     } else {
         txbuf = ts_data->bus_tx_buf;
         rxbuf = ts_data->bus_rx_buf;
-        memset(txbuf, 0x0, SPI_BUF_LENGTH);
-        memset(rxbuf, 0x0, SPI_BUF_LENGTH);
+        memset(txbuf, 0x0, txlen_need);
+        memset(rxbuf, 0x0, txlen_need);
     }
 
     txbuf[txlen++] = writebuf[0];
@@ -251,8 +251,8 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
     } else {
         txbuf = ts_data->bus_tx_buf;
         rxbuf = ts_data->bus_rx_buf;
-        memset(txbuf, 0x0, SPI_BUF_LENGTH);
-        memset(rxbuf, 0x0, SPI_BUF_LENGTH);
+        memset(txbuf, 0x0, txlen_need);
+        memset(rxbuf, 0x0, txlen_need);
     }
 
     txbuf[txlen++] = cmd[0];
@@ -289,7 +289,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
     }
 
     if (ret < 0) {
-        FTS_ERROR("data read(addr:%x) %s,status:%x,ret:%d", cmd[0],
+        pr_err_ratelimited("[FTS_TS/E]data read(addr:%x) %s,status:%x,ret:%d\n", cmd[0],
                   (i >= SPI_RETRY_NUMBER) ? "crc abnormal" : "fail",
                   rxbuf[3], ret);
     }
