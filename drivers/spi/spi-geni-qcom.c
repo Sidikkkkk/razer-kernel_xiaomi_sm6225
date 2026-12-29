@@ -22,7 +22,7 @@
 
 #define SPI_NUM_CHIPSELECT	(4)
 #define SPI_XFER_TIMEOUT_MS	(1000)
-#define SPI_AUTO_SUSPEND_DELAY	(250)
+#define SPI_AUTO_SUSPEND_DELAY	(1500)
 /* SPI SE specific registers */
 #define SE_SPI_CPHA		(0x224)
 #define SE_SPI_LOOPBACK		(0x22C)
@@ -1735,8 +1735,8 @@ static int spi_geni_probe(struct platform_device *pdev)
 	}
 
 	rt_pri = of_property_read_bool(pdev->dev.of_node, "qcom,rt");
-	if (rt_pri)
-		spi->rt = true;
+	(void)rt_pri;
+	spi->rt = true;
 	geni_mas->dis_autosuspend =
 		of_property_read_bool(pdev->dev.of_node,
 				"qcom,disable-autosuspend");
