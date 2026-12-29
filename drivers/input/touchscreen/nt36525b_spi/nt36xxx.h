@@ -25,6 +25,8 @@
 #include <linux/uaccess.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <linux/pm_qos.h>
+#include <linux/ratelimit.h>
 
 #include <linux/regulator/consumer.h>
 
@@ -35,7 +37,7 @@
 
 #include "nt36xxx_mem_map.h"
 
-#define NVT_DEBUG 1
+#define NVT_DEBUG 0
 
 //---GPIO number---
 #define NVTTOUCH_RST_PIN 980
@@ -115,7 +117,7 @@ extern const uint16_t gesture_key_array[];
 /*2019.12.06 longcheer taocheng add for charger mode begin*/
 /*functions description*/
 //enable tp usb plugin feature
-#define NVT_USB_PLUGIN 0 
+#define NVT_USB_PLUGIN 1
 #if NVT_USB_PLUGIN
 typedef struct touchscreen_usb_plugin_data {
 	bool valid;
@@ -188,6 +190,9 @@ struct nvt_ts_data {
 	struct workqueue_struct *event_wq;
 	struct work_struct suspend_work;
 	struct work_struct resume_work;
+	struct pm_qos_request pm_qos_req;
+	struct delayed_work pm_qos_work;
+	atomic_t pm_qos_active;
 };
 
 #if NVT_TOUCH_PROC
